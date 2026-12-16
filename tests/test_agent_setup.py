@@ -7,26 +7,43 @@ import tkinter as tk
 from unittest.mock import patch
 
 import pytest
+import launcher
 from ftp_mcp import setup
+
+
+@pytest.mark.parametrize("args", [[],["--setup"],["--self-test"]])
+def test_launcher_opens_settings_without_mcp_flag(args,monkeypatch):
+    monkeypatch.setattr(sys,"argv",["Renamed FTP.exe",*args])
+    with patch("ftp_mcp.setup.main") as gui:
+        launcher.main()
+    gui.assert_called_once_with()
+
+
+@pytest.mark.parametrize("args", [["--mcp"],["--http","--port","8090"],["--version"]])
+def test_launcher_routes_service_arguments(args,monkeypatch):
+    monkeypatch.setattr(sys,"argv",["CC Team FTP.exe",*args])
+    with patch("ftp_mcp.server.main") as serve:
+        launcher.main()
+    serve.assert_called_once_with()
 
 
 def test_form_and_config_use_the_same_executable(tmp_path, monkeypatch):
     folder = tmp_path / "安装 Team FTP"
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(folder/"CC Team FTP.exe"))
-    expected = str(folder/"ftp-mcp.exe")
-    assert setup.launch_spec() == (expected, [])
+    expected = sys.executable
+    assert setup.launch_spec() == (expected, ["--mcp"])
     cmd = setup.snippet(setup.FORMATS[3])
     if os.name == "nt":
-        assert cmd == f'"{expected}"'
+        assert cmd == f'"{expected}" --mcp'
     else:
         import shlex
-        assert shlex.split(cmd) == [expected]
+        assert shlex.split(cmd) == [expected,"--mcp"]
     codex, generic, vscode = [setup.snippet(fmt) for fmt in setup.FORMATS[:3]]
     for config in (tomllib.loads(codex)["mcp_servers"], json.loads(generic)["mcpServers"],
                    json.loads(vscode)["servers"]):
         assert config["team_ftp"]["command"] == expected
-        assert config["team_ftp"]["args"] == []
+        assert config["team_ftp"]["args"] == ["--mcp"]
 
 
 def test_python_launch_spec(monkeypatch):

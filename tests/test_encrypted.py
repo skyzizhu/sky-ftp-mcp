@@ -36,7 +36,7 @@ async def verify(tmp,protocol,port,pin="",tls_sha256=""):
     env=dict(FTP_MCP_HOME=str(tmp),TEST_SECRET="testpw",PYTHONUTF8="1",SSL_CERT_FILE=str(tmp/"ca.pem"))
     if tls_sha256:
         env.pop("SSL_CERT_FILE")
-    cmd=[os.environ["TEST_EXE"]] if "TEST_EXE" in os.environ else [sys.executable,"-m","ftp_mcp.server"]
+    cmd=[os.environ["TEST_EXE"],"--mcp"] if "TEST_EXE" in os.environ else [sys.executable,"-m","ftp_mcp.server"]
     async with stdio_client(StdioServerParameters(command=cmd[0],args=cmd[1:],env=env)) as (r,w):
         async with ClientSession(r,w) as session:
             await session.initialize()
@@ -167,6 +167,11 @@ def test_sftp(tmp_path):
                 try:
                     t.start_server(server=Auth())
                     t.join(15)
+                except (EOFError,ConnectionError,ssh.SSHException):
+                    # The first client deliberately rejects the server key before
+                    # authentication. Windows can report this as a reset during KEX.
+                    if i!=0:
+                        raise
                 finally:
                     t.close()
         threading.Thread(target=serve,daemon=True).start()

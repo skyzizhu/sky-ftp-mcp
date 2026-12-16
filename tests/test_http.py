@@ -16,8 +16,14 @@ def test_http(tmp_path):
     url = f"http://127.0.0.1:{port}/mcp"
     token = os.urandom(24).hex()
     cmd = [os.environ["TEST_EXE"]] if "TEST_EXE" in os.environ else [sys.executable,"-m","ftp_mcp.server"]
-    p = subprocess.Popen([*cmd,"--http","--port",str(port)],
-                         env=dict(os.environ,FTP_MCP_TOKEN=token,FTP_MCP_HOME=str(tmp_path)))
+    env=dict(os.environ,FTP_MCP_TOKEN=token,FTP_MCP_HOME=str(tmp_path))
+    job=None
+    if os.name=="nt" and "TEST_EXE" in os.environ:
+        # A one-file bootloader runs the HTTP server in a child process.
+        import win32job
+        job=win32job.CreateJobObject(None,"cc-ftp-test-"+os.urandom(16).hex())
+        env.update(TEMP=str(tmp_path),TMP=str(tmp_path))
+    p = subprocess.Popen([*cmd,"--http","--port",str(port)],env=env)
     async def probe():
         async with httpx.AsyncClient(headers={"Authorization":"Bearer "+token},trust_env=False) as client:
             async with streamable_http_client(url,http_client=client) as (r,w,_):
@@ -28,6 +34,8 @@ def test_http(tmp_path):
                     result = await session.call_tool("ftp_list_servers",{})
                     assert not result.isError
     try:
+        if job is not None:
+            win32job.AssignProcessToJobObject(job,p._handle)
         with httpx.Client(trust_env=False,timeout=0.75) as client:
             for _ in range(150):
                 assert p.poll() is None
@@ -39,5 +47,9 @@ def test_http(tmp_path):
             assert client.get(url,headers={"Origin":"https://example.org","Authorization":"Bearer "+token}).status_code==401
         asyncio.run(probe())
     finally:
-        p.terminate()
+        if job is not None:
+            win32job.TerminateJobObject(job,0)
+            job.Close()
+        if p.poll() is None:
+            p.terminate()
         p.wait(10)

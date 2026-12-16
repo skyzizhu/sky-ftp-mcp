@@ -232,9 +232,11 @@ def http_app(token):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version",action="version",version=f"{APP_NAME} {__version__}")
-    parser.add_argument("--http",action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mcp",action="store_true",help="Start the MCP server over stdio")
+    mode.add_argument("--http",action="store_true")
     parser.add_argument("--port",type=int,default=8765)
-    parser.add_argument("--setup",action="store_true")
+    mode.add_argument("--setup",action="store_true")
     args = parser.parse_args()
     if args.setup:
         from .setup import main as setup

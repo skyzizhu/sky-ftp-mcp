@@ -18,7 +18,7 @@ from ftp_mcp.setup import snippet, FORMATS
 
 def command():
     if "TEST_EXE" in os.environ:
-        return [os.environ["TEST_EXE"]]
+        return [os.environ["TEST_EXE"],"--mcp"]
     return [sys.executable,"-m","ftp_mcp.server"]
 
 

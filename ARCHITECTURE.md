@@ -2,6 +2,8 @@
 
 ## 工具调用路径
 
+Windows 使用 PyInstaller 单文件构建。launcher 根据参数分流，无参数启动 Tk 设置，`--mcp` 进入 stdio，`--http` 启动本机 HTTP。保留控制台引导程序以继承 Agent 的标准输入输出管道。设置器复制 sys.executable 对应的原始 EXE 路径，临时解压目录仅用于内置资源。
+
 | 模块 | 职责 | 变更时重点检查 |
 |---|---|---|
 | server | 注册 MCP 工具、声明参数和操作风险、启动 stdio 或本机 HTTP | 工具名称与默认值兼容、HTTP 鉴权 |
@@ -19,8 +21,12 @@
 3. 新增索引字段时更新 index_db 的建表和迁移逻辑。用 SQLite 的 user_version 区分版本，在事务中迁移，确保第二次打开不重复执行。扫描期间网络请求在写事务外执行。统计从同一快照读取总数、分组和排名，返回前复核列出的具体路径。
 4. 如搜索遗漏，先查站点、路径、过滤规则、索引范围与任务状态，再核对服务器权限和修改时间。若网络操作中断，先查实际源和目标状态再决定是否重试。审计日志仅用于判断站点、操作类别和异常类型。
 
+## 从源码运行
+
+Python 3.11+。在源码目录下创建并激活虚拟环境，运行 `python -m pip install .`，再运行 `ftp-mcp-setup`。图形界面需要 Tk 和系统凭据库，Linux 需要 Secret Service。非 Windows 系统提供源码，未经过平台实测。命令行入口为 `ftp-mcp`。无桌面环境可参考 sites.example.json 创建 sites.json 并在运行服务的进程环境中提供密码。不要把真实密码写入 JSON。
+
 ## 验证和发布
 
-在干净的 Windows x64 Python 3.12 虚拟环境安装 requirements-windows.lock。测试应使用临时 FTP_MCP_HOME 和回环服务。运行 `python -m pytest -q`、`python -m tests.benchmark_index`，另设 TEST_SETUP_GUI=1 分进程运行 Tk 用例。测试覆盖普通和加密协议、权限、移动、传输失败、索引迁移与后台任务。
+在干净的 Windows x64 Python 3.12 虚拟环境运行 `python -m pip install -r requirements-windows.lock`。测试应使用临时 FTP_MCP_HOME 和回环服务。运行 `python -m pytest -q`、`python -m tests.benchmark_index`，另设 TEST_SETUP_GUI=1 分进程运行 Tk 用例。测试覆盖普通和加密协议、权限、移动、传输失败、索引迁移与后台任务。
 
-发布时核对 pyproject.toml 和 ftp_mcp/__init__.py 的版本。推送后核对远端提交，从该提交导出干净目录，在目录内依次运行 `python -m PyInstaller --noconfirm team.spec` 和 `python release.py OUTPUT --binary-only --commit COMMIT`。OUTPUT 替换为新的输出目录，COMMIT 使用完整提交号。解压后验证 SHA256SUMS.txt、BUILD.txt 及两个可执行文件。运行设置器的 `--self-test`，将 TEST_EXE 设为解压后的 ftp-mcp.exe，复跑 test_bridge、test_encrypted、test_http。只向员工分发已验证的 Windows ZIP。
+发布时核对 pyproject.toml 和 ftp_mcp/__init__.py 的版本。推送后核对远端提交，从该提交导出干净目录，在目录内依次运行 `python -m PyInstaller --noconfirm team.spec` 和 `python release.py OUTPUT --binary-only --commit COMMIT`。OUTPUT 替换为新的输出目录，COMMIT 使用完整提交号。核对 SHA256SUMS.txt 和 BUILD.txt。用单独目录里的 CC Team FTP.exe 运行 `--self-test`，将 TEST_EXE 设为该 EXE 的绝对路径，复跑 test_bridge、test_encrypted、test_http 和 test_standalone。只向员工分发已验证的 EXE。

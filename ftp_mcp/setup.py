@@ -46,7 +46,7 @@ def open_folder(path):
 
 def launch_spec():
     if getattr(sys, "frozen", False):
-        return str(Path(sys.executable).with_name("ftp-mcp.exe")), []
+        return sys.executable, ["--mcp"]
     return sys.executable, ["-m","ftp_mcp.server"]
 
 
@@ -271,10 +271,8 @@ class App:
         row(0,"名称  Name","team_ftp","复制名称")
         row(1,"类型  Transport","选择本地命令（stdio）")
         row(2,"命令  Command",command,"复制路径")
-        if args:
-            row(3,"参数  Args","  ".join(args)+"  （分两项添加）","复制参数"," ".join(args))
-        else:
-            row(3,"参数  Args","留空，无需输入 [] 或引号")
+        hint = "  （单独一项，必填）" if len(args)==1 else "  （分两项添加）"
+        row(3,"参数  Args","  ".join(args)+hint,"复制参数"," ".join(args))
         row(4,"环境变量  Env","留空，FTP 账号和密码只在「站点与权限」中填写")
         row(5,"工作目录  CWD","留空。若必填，复制程序所在目录","复制目录",str(Path(command).parent))
         line = ttk.Frame(page,padding=0)
@@ -283,7 +281,9 @@ class App:
         full = self.copy_button(line,"复制完整命令",snippet(FORMATS[3]))
         full.pack(side="right",padx=(6,0))
         self.field_buttons["复制完整命令"] = full
-        ttk.Label(page,text="若只看到 URL，请先切换到 stdio。这里无需填写 FTP 服务器地址。",
+        tip = ("双击 EXE 打开设置。Agent 必须添加 --mcp 参数，保存后请重启 Agent。"
+               if getattr(sys,"frozen",False) else "若只看到 URL，请先切换到 stdio。这里无需填写 FTP 服务器地址。")
+        ttk.Label(page,text=tip,
                   style="Note.TLabel").pack(anchor="w",pady=(3,0))
 
     def copy_button(self,parent,title,value):
@@ -657,6 +657,10 @@ def main():
         app = App(root)
         root.update_idletasks()
         assert app.path_box.get("1.0","end-1c") == launch_spec()[0]
+        if getattr(sys,"frozen",False):
+            assert launch_spec()==(sys.executable,["--mcp"])
+            config = json.loads(snippet(DEFAULT_FORMAT))["mcpServers"]["team_ftp"]
+            assert config=={"command":sys.executable,"args":["--mcp"]}
         app.show_mode(1)
         for i in range(len(FORMATS)):
             app.fmt.current(i)

@@ -1,10 +1,13 @@
-CC Team FTP MCP    |    Windows x64
-给同事分发原始 ZIP 即可。不要分享站点 XML、凭据或配好的用户目录。
+CC Team FTP 1.1.1    |    Windows x64 单文件版
+给同事只需发送 CC Team FTP.exe。不要分享站点 XML、凭据或配好的用户目录。
 
-01   解压并打开
-     将整个文件夹解压到固定位置，保留 _internal 文件夹。
-     双击 CC Team FTP.exe。无需 Python、管理员权限或启动 FileZilla。
-     ftp-mcp.exe 由 Agent 启动，单独打开它时等待输入是正常现象。
+01   放好文件并打开
+     将 CC Team FTP.exe 放在自己可控的固定目录，例如 D:\Tools\CC Team FTP.exe。
+     双击打开设置，无需安装 Python、启动 FileZilla 或携带 _internal 文件夹。
+     程序启动时会临时释放运行组件，首次打开可能需要几秒。
+     从旧版升级时，先关闭旧程序，使用同一 Windows 用户打开新版即可沿用站点。
+     在 Agent 中编辑原有 team_ftp，改为新版路径，并新增一个参数 --mcp。
+     不带参数会打开设置窗口。若使用自定义 FTP_MCP_HOME，请继续沿用原值。
 
 02   选站点
      点「从 FileZilla 导入」，选择 %APPDATA%\FileZilla\sitemanager.xml
@@ -42,11 +45,12 @@ CC Team FTP MCP    |    Windows x64
      打开 Agent 的 MCP 设置，选择「添加服务器」。对照设置器第二页填写。
      名称 Name          team_ftp（多个 FTP 站点共用这一个 MCP 服务）
      类型 Transport     本地命令 / stdio
-     命令 Command       点「复制路径」并粘贴，指向本机 ftp-mcp.exe
-     参数 Args          留空，不输入 []，不加引号
+     命令 Command       点「复制路径」并粘贴，指向本机 CC Team FTP.exe
+     参数 Args          --mcp（必填，作为一项添加，不加引号）
      环境变量 Env       留空，账号密码已在「站点与权限」中设置
      工作目录 CWD       留空，若必填，点「复制目录」并粘贴
      如果只有一个命令行输入框，点「复制完整命令」并粘贴。
+     示例  "D:\Tools\CC Team FTP.exe" --mcp
      若仅显示 URL，先切换到本地 stdio 类型。不要在 URL 中填 FTP 主机地址。
 
      方式二  手动配置文件
