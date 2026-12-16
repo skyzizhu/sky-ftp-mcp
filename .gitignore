@@ -1,0 +1,38 @@
+# Python and local development
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+.coverage
+htmlcov/
+.idea/
+.vscode/
+
+# Build and release output
+/build/
+/dist/
+/dist[0-9]*/
+/outputs/
+*.zip
+*.exe
+
+# Personal FTP settings, credentials and local indexes
+.env
+.env.*
+sites.json
+sites.*.json
+!sites.example.json
+sitemanager.xml
+recentservers.xml
+*.pem
+*.key
+*.pfx
+*.p12
+*.log
+index-v1/
+*.db
+*.sqlite*
+known_hosts

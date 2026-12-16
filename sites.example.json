@@ -1,0 +1,14 @@
+{
+  "demo": {
+    "protocol":"ftps",
+    "host":"ftp.example.org",
+    "port":21,
+    "user":"demo",
+    "root":"/",
+    "password_env":"DEMO_FTP_PASSWORD",
+    "local":"",
+    "write":false,
+    "download":false,
+    "delete":false
+  }
+}
