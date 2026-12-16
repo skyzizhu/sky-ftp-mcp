@@ -12,9 +12,9 @@ import uuid
 from queue import Queue
 from datetime import datetime
 
-from . import APP_NAME
+from . import APP_NAME, __version__
 from .index_panel import IndexPanel
-from .config import Site, sites, save, vault, password, filezilla, VAULT
+from .config import Site, sites, save, vault, password, filezilla, VAULT, DEFAULT_EXCLUDES
 from .transport import connect, inspect_certificate
 
 DEFAULT_FORMAT = "通用 · JSON"
@@ -93,7 +93,7 @@ def permission_style(root, style):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title(f"{APP_NAME}   /   MCP 连接设置")
+        root.title(f"{APP_NAME}  {__version__}   /   MCP 连接设置")
         root.configure(bg="#eff3f7")
         root.resizable(True,True)
         for name in ("TkDefaultFont","TkTextFont","TkMenuFont"):
@@ -186,7 +186,7 @@ class App:
         ttk.Label(access,text="额外权限",style="Title.TLabel").pack(side="left",padx=(0,8))
         self.permission_icons = permission_style(root, style)
         self.permission_boxes = {}
-        for k,label in [("download","下载到本地"),("write","上传、新建与重命名"),("delete","删除文件或空目录")]:
+        for k,label in [("download","下载到本地"),("write","上传、新建、移动和改名"),("delete","删除文件或空目录")]:
             var = self.v[k] = tk.BooleanVar()
             box = self.permission_boxes[k] = ttk.Checkbutton(
                 access, text=" "+label, variable=var, style="Permission.TCheckbutton")
@@ -198,7 +198,8 @@ class App:
                  style="Note.TLabel",justify="left").grid(row=8,column=0,columnspan=4,sticky="w",pady=5)
         bar = ttk.Frame(form)
         bar.grid(row=9,column=0,columnspan=4,sticky="ew",pady=(5,0))
-        ttk.Label(bar,text="按需连接，测试完成后自动断开。",style="Note.TLabel").pack(side="left")
+        self.v["exclude_patterns"] = tk.StringVar()
+        ttk.Button(bar,text="敏感名称过滤…",command=self.edit_excludes).pack(side="left")
         self.save_button = ttk.Button(bar,text="保存并接入 Agent",style="Save.TButton",command=self.persist)
         self.save_button.pack(side="right")
         self.test_button = ttk.Button(bar,text="测试连接",command=self.test)
@@ -353,12 +354,40 @@ class App:
         self.save_button.configure(state="normal")
         self.show_status("未保存   ·   待测试")
 
+    def edit_excludes(self):
+        win = tk.Toplevel(self.root)
+        win.title("敏感名称过滤")
+        win.transient(self.root)
+        panel = ttk.Frame(win,padding=14)
+        panel.pack(fill="both",expand=True)
+        ttk.Label(panel,text="每行一个文件或目录名，可用 * 和 ?，忽略大小写。目录命中时排除整个子树。\n"
+                  "影响列举、索引、读取和传输等操作。清空后仍会保护 .env、私钥等内置名称。\n"
+                  "修改后请保存站点。新规则使用独立索引，首次查询需要扫描。").pack(anchor="w")
+        editor = tk.Text(panel,width=62,height=10)
+        editor.pack(fill="both",expand=True,pady=8)
+        def show(patterns):
+            editor.delete("1.0","end")
+            editor.insert("1.0","\n".join(patterns))
+        show(self.v["exclude_patterns"].get().split(";"))
+        def apply():
+            rules = [p.strip() for p in editor.get("1.0","end").splitlines() if p.strip()]
+            if len(rules)>40 or any(len(p)>128 or any(c in p for c in "/\\;\t") for p in rules):
+                messagebox.showerror("规则无效","最多 40 条，每条最多 128 字，不能包含路径分隔符、制表符或分号。",parent=win)
+                return
+            self.v["exclude_patterns"].set(";".join(rules))
+            win.destroy()
+        ttk.Button(panel,text="恢复默认",command=lambda:show(DEFAULT_EXCLUDES)).pack(side="left")
+        ttk.Button(panel,text="确定",style="Save.TButton",command=apply).pack(side="right")
+        ttk.Button(panel,text="取消",command=win.destroy).pack(side="right",padx=6)
+        win.grab_set()
+
     def reset(self):
         self.pick["values"] = list(sites())
         for k,v in self.v.items():
             v.set(False if isinstance(v,tk.BooleanVar) else "")
         for k,v in dict(root="/",protocol="ftps",port=21,encoding="utf-8",local=str(self.default_local)).items():
             self.v[k].set(v)
+        self.v["exclude_patterns"].set(";".join(DEFAULT_EXCLUDES))
         self.show_status("新站点   ·   待测试")
 
     def select(self):
@@ -368,7 +397,7 @@ class App:
         self.v["pw"].set("")
         for k,value in s.model_dump().items():
             if k in self.v:
-                self.v[k].set(value)
+                self.v[k].set(";".join(value) if k=="exclude_patterns" else value)
         if not s.local:
             self.v["local"].set(str(self.default_local))
         last = self.results.get(name)
@@ -441,6 +470,7 @@ class App:
 
     def matches_saved(self,alias,site):
         fields=site.model_dump()
+        fields["exclude_patterns"]=";".join(site.exclude_patterns)
         # A suggested folder on an older site is not yet an enabled upload source.
         if not site.local:
             fields["local"] = str(self.default_local)
@@ -457,6 +487,7 @@ class App:
         old = sites().get(alias)
         if old and not selected:
             raise ValueError("别名已被使用，请选择原站点或换一个别名")
+        v["exclude_patterns"] = tuple(filter(None,v["exclude_patterns"].split(";")))
         s = Site(**v)
         if s.local:
             self.local_folder(s.local)

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -71,9 +72,9 @@ def test_stdio(tmp_path):
             async with ClientSession(r,w) as session:
                 assert (await session.initialize()).serverInfo.name=="CC Team FTP"
                 tools = await session.list_tools()
-                assert len(tools.tools)==19
+                assert len(tools.tools)==22
                 assert {"ftp_search_files","ftp_search_directories","ftp_get_tree","ftp_find_versions",
-                        "ftp_index_status","ftp_refresh_index"} <= {t.name for t in tools.tools}
+                        "ftp_index_status","ftp_refresh_index","ftp_statistics","ftp_cancel_refresh"} <= {t.name for t in tools.tools}
                 async def call(name,fail=False,**kw):
                     if name!="list_servers":
                         kw.setdefault("server","demo")
@@ -101,10 +102,15 @@ def test_stdio(tmp_path):
                 await call("delete",path="/项目/sub",kind="dir")
                 await call("delete",path="/项目/新",kind="file")
                 assert not (await call("search_files",query="新"))["entries"]
-                await call("upload_file",local_path="测试.txt",remote_path="/项目/t")
+                uploaded=await call("upload_file",local_path="测试.txt",remote_path="/项目/t")
+                digest=hashlib.sha256((local/"测试.txt").read_bytes()).hexdigest()
+                assert uploaded["sha256"]==digest
                 await call("upload_file",True,local_path="测试.txt",remote_path="/项目/t")
                 assert (await call("read_file",path="/项目/t"))["untrusted_text"]=="你好 MCP"
-                await call("download_file",remote_path="/项目/t",local_path="out/doc")
+                await call("download_file",True,remote_path="/项目/t",local_path="out/doc",expected_sha256="0"*64)
+                assert not list((local/"out").iterdir())
+                downloaded=await call("download_file",remote_path="/项目/t",local_path="out/doc",expected_sha256=digest)
+                assert downloaded["sha256"]==digest
                 assert (local/"out/doc").read_bytes()==(local/"测试.txt").read_bytes()
                 await call("download_file",True,remote_path="/项目/t",local_path="out/doc")
                 await call("download_file",True,remote_path="/项目/t",local_path="../bad")
@@ -123,6 +129,20 @@ def test_stdio(tmp_path):
                 versions=await call("find_versions",filename="方案.docx")
                 assert [r["version_hint"] for r in versions["entries"]]==["V10","V2"]
                 assert versions["scanned_now"]==0
+                top=await call("search_files",sort="size",order="desc",min_size=1,limit=1)
+                assert top["entries"][0]["path"]=="/tree/blob"
+                stats=await call("statistics",group_by="extension",top_n=1,limit=1)
+                assert stats["files"]==4 and stats["largest"][0]["size"]==len(binary)
+                assert stats["next_offset"]==1 and stats["ranking_complete"]
+                await call("statistics",True,modified_after="bad")
+                job=await call("refresh_index",background=True,restart=True)
+                for _ in range(100):
+                    status=await call("index_status")
+                    if status["job"]["state"]!="running":
+                        break
+                    await asyncio.sleep(.05)
+                assert status["job"]["job_id"]==job["job"]["job_id"] and status["job"]["state"]=="ready"
+                await call("cancel_refresh",True,job_id=job["job"]["job_id"])
                 (base/"外部新增").mkdir()
                 (base/"外部新增"/"交付.docx").write_bytes(b"from another client")
                 added=await call("search_files",query="交付")
@@ -132,6 +152,33 @@ def test_stdio(tmp_path):
                 await call("download_directory",local_path="copy",remote_path="/tree",dry_run=False)
                 assert (local/"copy/blob").read_bytes()==binary
                 assert (local/"copy/空").is_dir()
+                assert (await call("move",source="/项目/t",destination_dir="/tree"))["path"]=="/tree/t"
+                assert (base/"项目/t").exists() and not (base/"tree/t").exists()
+                await call("move",True,server="ro",source="/项目/t",destination_dir="/",dry_run=False)
+                await call("move",True,source="/tree",destination_dir="/tree/空",dry_run=False)
+                await call("move",True,source="/tree",destination_dir="/不存在",dry_run=False)
+                await call("move",True,source="/",destination_dir="/项目",dry_run=False)
+                await call("move",True,source="/tree",destination_dir="/项目/t",dry_run=False)
+                await call("move",source="/项目/t",destination_dir="/tree",dry_run=False)
+                assert (base/"tree/t").is_file() and not (base/"项目/t").exists()
+                await call("create_file",path="/项目/t")
+                await call("move",True,source="/tree/t",destination_dir="/项目",dry_run=False)
+                assert (base/"项目/t").stat().st_size==0 and (base/"tree/t").stat().st_size>0
+                assert (await call("move",source="/tree/",destination_dir="/项目/"))["dry_run"]
+                assert (await call("move",source="/tree",destination_dir="/项目",dry_run=False))["type"]=="dir"
+                assert (base/"项目/tree/空").is_dir() and not (base/"tree").exists()
+                moved=await call("search_files",query="blob")
+                assert [item["path"] for item in moved["entries"]]==["/项目/tree/blob"]
+                assert (await call("move",source="/项目/tree",destination_dir="/",dry_run=False))["path"]=="/tree"
+                assert (await call("delete",path="/tree/blob",kind="file",dry_run=True))["dry_run"]
+                assert (await call("rename",source="/tree/blob",target="/tree/new",dry_run=True))["dry_run"]
+                assert (base/"tree/blob").read_bytes()==binary and not (base/"tree/new").exists()
+                (base/"账号和密码.txt").write_bytes(b"fixture")
+                await call("read_file",True,path="/账号和密码.txt")
+                await call("download_file",True,remote_path="/账号和密码.txt",local_path="copy/no")
+                assert (await call("list"))["skipped"]==1
+                assert (await call("refresh_index",restart=True))["coverage"]=="partial"
+                assert not (await call("search_files",query="密码"))["entries"]
     try:
         asyncio.run(check())
     finally:

@@ -52,6 +52,11 @@ async def verify(tmp,protocol,port,pin="",tls_sha256=""):
             result=await session.call_tool("ftp_search_files",dict(server="demo",query="DATA"))
             assert not result.isError,result.content
             assert json.loads(result.content[0].text)["entries"][0]["path"]=="/data"
+            (tmp/"remote"/"archive").mkdir()
+            result=await session.call_tool("ftp_move",dict(server="demo",source="/data",
+                                                            destination_dir="/archive",dry_run=False))
+            assert not result.isError,result.content
+            assert (tmp/"remote"/"archive"/"data").read_bytes()==b"test data"
     assert (local/"out").read_bytes()==b"test data"
 
 
@@ -105,7 +110,7 @@ def test_ftps(tmp_path,protocol,pinned):
             assert expiry==cert.not_valid_after_utc.date().isoformat()
             assert not seen
         asyncio.run(verify(tmp_path,protocol,port,tls_sha256=fingerprint))
-        assert seen==["tester","tester","tester"]
+        assert seen==["tester"]*4
     finally:
         server.close_all()
 
@@ -130,13 +135,15 @@ def test_sftp(tmp_path):
         def check_channel_request(self,kind,id):
             return ssh.OPEN_SUCCEEDED if kind=="session" else ssh.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
     def path(p):
+        if p in ("/archive","/archive/data"):
+            return root/p[1:]
         assert p.startswith("/") and p[1:] and not any(c in p[1:] for c in "/\\:")
         assert p[1:] not in [".",".."]
         return root/p[1:]
     class Storage(ssh.SFTPServerInterface):
         def list_folder(self,p):
-            assert p=="/"
-            return [ssh.SFTPAttributes.from_stat(x.stat(),x.name) for x in root.iterdir()]
+            folder=root if p=="/" else path(p)
+            return [ssh.SFTPAttributes.from_stat(x.stat(),x.name) for x in folder.iterdir()]
         def open(self,p,flags,attr):
             h=ssh.SFTPHandle(flags)
             if flags & os.O_WRONLY:
@@ -152,7 +159,7 @@ def test_sftp(tmp_path):
         sock.bind(("127.0.0.1",0))
         sock.listen()
         def serve():
-            for i in range(4):
+            for i in range(5):
                 conn,_=sock.accept()
                 t=ssh.Transport(conn)
                 t.add_server_key(key)

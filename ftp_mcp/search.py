@@ -1,207 +1,23 @@
-"""Local listing index. One SQLite file per configured remote identity, no file bodies."""
+"""Crawl authorized listings, query local metadata, and revalidate candidate paths."""
 from collections import OrderedDict
 from contextlib import closing
-from datetime import datetime, timezone
 import fnmatch
 import ftplib
-import hashlib
-import json
-from pathlib import PurePosixPath
 import re
-import sqlite3
 import time
-import unicodedata
 
-from . import config
-from .files import Files, checked, child, join
+from .files import Files, child, join
+from .index_db import (
+    active_job, bounds, current_job, depth, drop_branch, open_db, policy, relative,
+    reserve_miss, reset_data, timestamp,
+)
+from .metadata import normalized_time, constraints, ordering, statistics
+from .versions import file_fields, fold, family_parts, split_title
 
 TTL = 15 * 60
-MISS_COOLDOWN = 60
 AUTO_SECONDS = 4
 MAX_DEPTH = 64
 BATCH = 64
-
-# Each directory is both a queue item and a record of the last listing attempt.
-# Paths are relative to the configured root, including a leading slash.
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS policy (
-    id INTEGER PRIMARY KEY CHECK(id=1), ttl INTEGER NOT NULL DEFAULT 900,
-    on_miss INTEGER NOT NULL DEFAULT 1, interval INTEGER NOT NULL DEFAULT 0,
-    due REAL NOT NULL DEFAULT 0, ticket TEXT DEFAULT '', resume INTEGER DEFAULT 0,
-    last_result TEXT DEFAULT ''
-);
-INSERT OR IGNORE INTO policy(id) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM policy);
-CREATE TABLE IF NOT EXISTS miss_checks (base TEXT PRIMARY KEY, checked REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS dirs (
-    path TEXT PRIMARY KEY, depth INTEGER NOT NULL, scanned REAL DEFAULT 0,
-    failed INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS due ON dirs(scanned,depth,path);
-CREATE TABLE IF NOT EXISTS rounds (
-    base TEXT, levels INTEGER, cutoff REAL, finished REAL,
-    PRIMARY KEY(base,levels)
-);
-CREATE TABLE IF NOT EXISTS items (
-    path TEXT PRIMARY KEY, parent TEXT, depth INTEGER, kind TEXT, name TEXT,
-    folded TEXT, ext TEXT, family TEXT, tag TEXT, verkey TEXT,
-    size INTEGER, modified TEXT
-);
-CREATE INDEX IF NOT EXISTS parent_idx ON items(parent);
-CREATE INDEX IF NOT EXISTS names ON items(kind,folded);
-CREATE INDEX IF NOT EXISTS kind_paths ON items(kind,path);
-CREATE INDEX IF NOT EXISTS families ON items(family,ext);
-CREATE INDEX IF NOT EXISTS extensions ON items(kind,ext);
-CREATE INDEX IF NOT EXISTS chronology ON items(kind,modified DESC,path);
-"""
-
-# A path prefix ending in slash has the exclusive upper bound ending in '0'.
-# A binary range avoids LIKE wildcards in user-supplied directory names.
-def bounds(base):
-    return base.rstrip("/")+"/", base.rstrip("/")+"0"
-
-
-def keypath(server,site):
-    fields = ("protocol","host","port","root","user","secret_id","password_env","encoding","pin","tls_sha256")
-    key = json.dumps([server, *[getattr(site,k) for k in fields]],ensure_ascii=False)
-    # Limit the pathname for Windows SQLite journal/WAL sidecars in long profile directories.
-    return config.HOME/"index-v1"/(hashlib.sha256(key.encode()).hexdigest()[:32]+".db")
-
-
-def open_db(server,site):
-    path = keypath(server,site)
-    path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    db = sqlite3.connect(path,timeout=8)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
-    db.executescript(SCHEMA)
-    db.create_function("fold",1,fold,deterministic=True)
-    return db
-
-
-def fold(text):
-    return unicodedata.normalize("NFKC", text).casefold()
-
-
-def timestamp(epoch):
-    if not epoch:
-        return None
-    return datetime.fromtimestamp(epoch,timezone.utc).isoformat(timespec="seconds")
-
-
-def policy(db):
-    return db.execute("SELECT * FROM policy WHERE id=1").fetchone()
-
-
-def configure(server,site,minutes,on_miss,interval):
-    """Settings live beside the index, not in a shared sites.json or a password store."""
-    if not 1<=minutes<=1440 or (interval!=0 and not 5<=interval<=1440):
-        raise ValueError("有效期为 1–1440 分钟，定时更新为 5–1440 分钟或关闭")
-    with closing(open_db(server,site)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        previous=policy(db)
-        if previous["ttl"]!=minutes*60:
-            db.execute("DELETE FROM rounds WHERE finished>0")
-        if previous["interval"]!=interval*60:
-            db.execute("UPDATE policy SET interval=?,due=?,ticket='',resume=0,last_result=''",
-                       (interval*60,time.time()+interval*60 if interval else 0))
-        db.execute("UPDATE policy SET ttl=?,on_miss=?",(minutes*60,int(on_miss)))
-
-
-def reset_data(db):
-    for table in ("items","dirs","rounds","miss_checks"):
-        db.execute("DELETE FROM "+table)
-
-
-def clear_local(server,site):
-    """Only clear this local metadata DB. Disable scheduling to prevent immediate recreation."""
-    with closing(open_db(server,site)) as db, db:
-        db.execute("PRAGMA secure_delete=ON")
-        db.execute("BEGIN IMMEDIATE")
-        reset_data(db)
-        db.execute("UPDATE policy SET interval=0,due=0,ticket='',resume=0,last_result=''")
-
-
-def reserve_miss(db,base):
-    now=time.time()
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        # Don't restart a large scan immediately after the Agent resumes it
-        # and reissues the original query. That scan may itself take minutes.
-        row=db.execute("SELECT finished FROM rounds WHERE base=? AND levels=0",(base,)).fetchone()
-        if row and now-MISS_COOLDOWN<row["finished"]<=now:
-            return False
-        db.execute("DELETE FROM miss_checks WHERE checked<=? OR checked>?",(now-MISS_COOLDOWN,now))
-        return db.execute("INSERT OR IGNORE INTO miss_checks VALUES(?,?)",(base,now)).rowcount==1
-
-
-# Strip only recognizable trailing revision markers, never an arbitrary project number.
-REVISION = re.compile(
-    r"[\s_.\-（(\[【]*("
-    r"(?:v(?:er(?:sion)?)?|rev|修订版?|版本|第)\s*\d+(?:\.\d+){0,4}版?"
-    r"|20\d{2}[-._年]?(?:0[1-9]|1[0-2])[-._月]?(?:0[1-9]|[12]\d|3[01])日?"
-    r"|初稿|草稿|修订稿|修订版|送审稿|评审稿|定稿|最终稿|最终版|正式版|终稿|final|draft"
-    r")[\s）)\]】]*$",re.I)
-
-
-def family_parts(stem):
-    stem = unicodedata.normalize("NFKC",stem).strip()
-    labels = []
-    number = ""
-    while match := REVISION.search(stem):
-        rest = stem[:match.start()].strip()
-        if not rest:
-            break
-        tag = match[1]
-        if tag.lower().startswith(("v","rev","第","版本","修订")) and not number:
-            number = ".".join(n.zfill(10) for n in re.findall(r"\d+",tag))
-        labels.append(tag)
-        stem = rest
-    return re.sub(r"[\s_-]+","",fold(stem)), " ".join(reversed(labels)),number
-
-
-def file_fields(name):
-    ext = PurePosixPath(name).suffix
-    stem = name.removesuffix(ext)
-    return fold(ext.lstrip(".")), *family_parts(stem)
-
-
-def relative(path):
-    return "/"+"/".join(checked(path))
-
-
-def depth(path):
-    return 0 if path=="/" else path.count("/")
-
-
-def invalidate(server,site,paths):
-    """Queue changed parents only. A newly discovered directory queues its own children."""
-    dbfile = keypath(server,site)
-    if not dbfile.is_file():
-        return
-    with closing(sqlite3.connect(dbfile,timeout=8)) as db, db:
-        for raw in paths:
-            try:
-                path = relative(raw)
-            except (ValueError,PermissionError):
-                continue
-            parent = path.rpartition("/")[0] or "/"
-            while True:
-                if db.execute("UPDATE dirs SET scanned=0 WHERE path=?",(parent,)).rowcount or parent=="/":
-                    break
-                parent = parent.rpartition("/")[0] or "/"
-            if path != "/" and db.execute("SELECT 1 FROM dirs WHERE path=?",(path,)).fetchone():
-                # A moved/deleted directory must not keep old descendants in search.
-                drop_branch(db,path)
-                db.execute("DELETE FROM items WHERE path=?",(path,))
-
-
-def drop_branch(db,path):
-    lo,hi = bounds(path)
-    db.execute("DELETE FROM items WHERE path>=? AND path<?",(lo,hi))
-    db.execute("DELETE FROM dirs WHERE path=? OR (path>=? AND path<?)",(path,lo,hi))
-    db.execute("DELETE FROM rounds WHERE base=? OR (base>=? AND base<?)",(path,lo,hi))
-
 
 class Stale(Exception):
     pass
@@ -246,7 +62,7 @@ class Index(Files):
         if raw is not None:
             for name,item in raw.items():
                 try:
-                    dest = join(path,child(name))
+                    dest = join(path,child(name,self.s.exclude_patterns))
                     if len(dest)>4096 or item["type"] not in ("file","dir"):
                         raise ValueError
                 except (ValueError,PermissionError):
@@ -262,7 +78,7 @@ class Index(Files):
                 else:
                     attrs = file_fields(name)
                 rows.append((dest,path,level+1,item["type"],name,fold(name),*attrs,
-                             item.get("size"),item.get("modified")))
+                             item.get("size"),normalized_time(item.get("modified"))))
         for gone in old:
             drop_branch(db,gone)
         db.executemany("INSERT OR IGNORE INTO dirs(path,depth) VALUES (?,?)",folders)
@@ -273,6 +89,8 @@ class Index(Files):
     def scan(self,seconds,restart,rebuild=False):
         stop = time.monotonic()+seconds
         db = self.db
+        self.check_ticket()
+        cache_version = db.execute("PRAGMA data_version").fetchone()[0]
         self.listing_for(self.base)  # Check the request scope before changing its index.
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -300,6 +118,11 @@ class Index(Files):
                 # Network I/O must not hold the SQLite writer lock. Another client
                 # may have refreshed, moved or cleared the directory in the meantime.
                 revision = db.execute("PRAGMA data_version").fetchone()[0]
+                if revision!=cache_version:
+                    # A concurrent move can invalidate cached parents between two listings.
+                    self.cache.clear()
+                    self.blocked.clear()
+                    cache_version = revision
                 if not db.execute("SELECT 1 FROM dirs WHERE path=? AND scanned=?",(path,prior)).fetchone():
                     continue
                 raw = self.listing_for(path)
@@ -312,10 +135,17 @@ class Index(Files):
                         break
                     if db.execute("SELECT 1 FROM dirs WHERE path=? AND scanned=?",(path,prior)).fetchone():
                         self.index_one(path,level,raw)
+                        if self.job_id:
+                            db.execute("UPDATE refresh_job SET scanned=scanned+1,updated=? WHERE job_id=?",
+                                       (time.time(),self.job_id))
                         done += 1
         return done
 
     def check_ticket(self):
+        if self.job_id:
+            job = active_job(self.db)
+            if not job or job["job_id"]!=self.job_id or job["state"]!="running":
+                raise InterruptedError("后台索引更新已停止")
         if self.ticket and policy(self.db)["ticket"]!=self.ticket:
             raise InterruptedError("定时任务已取消")
 
@@ -334,6 +164,8 @@ class Index(Files):
         if not self.resuming and not pending:
             return
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.check_ticket()
             self.db.execute("INSERT OR REPLACE INTO rounds VALUES(?,?,?,?)",
                             (*self.round,self.cutoff,0 if pending else time.time()))
 
@@ -350,12 +182,13 @@ class Index(Files):
         files = self.db.execute("SELECT count(*) FROM items WHERE kind='file' AND "+self.within,
                                 self.within_params).fetchone()[0]
         return dict(state=state,files=files,directories=info["directories"],pending=info["pending"],
+                    processed_directories=info["directories"]-info["pending"],
                     inaccessible=info["failed"],skipped=info["skipped"],last_scan=timestamp(info["latest"]),
                     ttl_seconds=self.settings["ttl"], refresh_on_miss=bool(self.settings["on_miss"]),
                     schedule_seconds=self.settings["interval"],next_scheduled=timestamp(self.settings["due"]),
                     last_scheduled_result=self.settings["last_result"] or None)
 
-    def filters(self,mode,query,match,in_path,extension,dirs_only,sort):
+    def filters(self,mode,query,match,in_path,extension,dirs_only,sort,order,bounds_filter):
         clauses = [self.within]
         values = list(self.within_params)
         if mode!="tree" or dirs_only:
@@ -364,17 +197,13 @@ class Index(Files):
         if mode=="versions":
             if "/" in query or "\\" in query:
                 raise ValueError("请将文件名和搜索目录分别传入 filename 和 path")
-            stem = fold(query)
-            # A bare version like V1.2 has no document extension.
-            suffix = PurePosixPath(stem).suffix
-            if suffix and not suffix[1:].isdigit() and not REVISION.fullmatch(suffix[1:]):
-                stem,extension = stem.removesuffix(suffix),suffix
-            family,_,_ = family_parts(stem)
-            if not family:
+            stem,extension = split_title(fold(query))
+            self.family,_,_ = family_parts(stem)
+            if not self.family:
                 raise ValueError("请提供文件名或标题")
-            clauses.append("family=?")
-            values.append(family)
-        elif mode!="tree":
+            clauses.append("family=?" if match=="exact" else "instr(family,?)>0")
+            values.append(self.family)
+        elif mode!="tree" and query:
             needle = fold(query)
             field = "fold(path)" if in_path else "folded"
             if match=="exact":
@@ -394,17 +223,31 @@ class Index(Files):
                 raise ValueError("扩展名用英文逗号分隔，最多 20 种")
             clauses.append("ext IN ("+",".join("?" for _ in extensions)+")")
             values.extend(extensions)
-        order = "modified DESC,path" if sort=="modified" else "path"
+        self.unknown_sql = None
+        self.check_metadata = bool(bounds_filter) or sort in ("size","modified") or mode=="statistics"
+        if bounds_filter:
+            # SQL UNKNOWN means a missing timestamp/size could change the outcome.
+            predicate = "("+" AND ".join(c for c,_ in bounds_filter)+")"
+            self.unknown_sql = " AND ".join([*clauses,predicate+" IS NULL"])
+            clauses.append(predicate)
+            values.extend(v for _,v in bounds_filter)
+        elif sort in ("size","modified"):
+            self.unknown_sql = " AND ".join([*clauses,sort+" IS NULL"])
+        order = ordering(sort,order)
         if mode=="versions":
-            order = "verkey DESC,modified DESC,path"
+            order = "(family=?) DESC,family,verkey DESC,modified DESC,path"
+            values.append(self.family)
         return " AND ".join(clauses),values,order
 
     def page(self,mode,sql,values,order,match,in_path,offset,limit):
         # SQLite may otherwise prefer a full ordered path scan for LIMIT.
         hint = (" INDEXED BY families" if mode=="versions" else
                 " INDEXED BY names" if match=="exact" and not in_path else "")
-        rows = self.db.execute("SELECT path,kind,depth,tag FROM items"+hint+" WHERE "+sql+
+        rows = self.db.execute("SELECT path,kind,depth,tag,family,size,modified FROM items"+hint+" WHERE "+sql+
                                " ORDER BY "+order+" LIMIT ? OFFSET ?",(*values,limit+1,offset)).fetchall()
+        return self.verify(rows,mode,offset,limit)
+
+    def verify(self,rows,mode,offset,limit):
         hits = []
         stale = verified = 0
         deadline = time.monotonic()+AUTO_SECONDS
@@ -417,23 +260,68 @@ class Index(Files):
             except (Stale,FileNotFoundError,PermissionError,FileExistsError,ValueError):
                 stale += 1
                 continue
+            if self.check_metadata and r["kind"]=="file" and (r["size"]!=live.get("size")
+                    or r["modified"]!=normalized_time(live.get("modified"))):
+                # Never show an out-of-range live result under an obsolete index ranking.
+                stale += 1
+                continue
             hit = dict(live,path=r["path"],depth=r["depth"]-self.level)
             if mode=="versions":
                 hit["version_hint"] = r["tag"] or None
+                hit["version_group"] = r["family"]
+                hit["match_basis"] = "exact_title" if self.family==r["family"] else "partial_title"
             hits.append(hit)
         return dict(entries=hits,offset=offset,next_offset=offset+verified if len(rows)>verified else None,
                     stale_skipped=stale)
 
+    def missing_metadata(self,values):
+        if not self.unknown_sql:
+            return 0
+        return self.db.execute("SELECT count(*) FROM items WHERE "+self.unknown_sql,values).fetchone()[0]
+
+    def summarize(self,sql,values,group_by,limit,offset,top_n):
+        # Read totals, groups, ranking and coverage from one snapshot. Release
+        # the reader before making any additional network requests.
+        with self.db:
+            self.db.execute("BEGIN")
+            result = statistics(self,sql,values,group_by,limit,offset)
+            result["index"] = self.status()
+            result["metadata_unavailable"] = self.missing_metadata(values)
+            if top_n:
+                largest = self.db.execute("SELECT path,kind,depth,size,modified FROM items WHERE "+sql+
+                    " AND size IS NOT NULL ORDER BY size DESC,path LIMIT ?",(*values,top_n)).fetchall()
+        if group_by=="directory":
+            root,_ = self.lookup(self.base,"dir")
+            visible = self.rows(root)
+            groups = result["groups"]
+            result["groups"] = [g for g in groups if g["bucket"]==self.base or
+                 visible.get(g["bucket"].rsplit("/",1)[-1],{}).get("type")=="dir"]
+            result["stale_skipped"] = len(groups)-len(result["groups"])
+        if top_n:
+            verified = self.verify(largest,"statistics",0,top_n)
+            result["largest"] = verified["entries"]
+            result["ranking_complete"] = len(result["largest"])==len(largest) and not result["unknown_size"]
+            result["stale_skipped"] = result.get("stale_skipped",0)+verified["stale_skipped"]
+        result["note"] = "总数和字节数按本机索引汇总，未逐项联网核实。分组分页不影响总数。空目录数不受文件筛选影响。"
+        if top_n and not result["ranking_complete"]:
+            result["note"] += "部分大小未知或路径未复核完，排名不完整。可用 ftp_search_files 按大小分页复核。"
+        return result
+
     def execute(self,mode,path="/",query="",match="contains",in_path=False,extension="",
                 offset=0,limit=50,sort="path",max_depth=None,dirs_only=False,seconds=AUTO_SECONDS,restart=False,
-                rebuild=False,ticket=None):
+                rebuild=False,ticket=None,order="auto",min_size=None,max_size=None,
+                modified_after="",modified_before="",group_by="extension",top_n=0,job_id=None):
         self.ticket = ticket
+        self.job_id = job_id
         query = query.strip()
-        if mode in ("files","directories","versions") and not 1<=len(query)<=256:
+        if len(query)>256 or mode in ("files","directories","versions") and not query:
             raise ValueError("请输入 1 至 256 字的文件名、关键词或通配符")
+        if not 0<=top_n<=100:
+            raise ValueError("top_n 为 0..100")
+        bounds_filter = constraints(min_size,max_size,modified_after,modified_before)
         if not 1<=limit<=200 or not 0<=offset<=2**63-1 or not 1<=seconds<=30:
             raise ValueError("limit 为 1..200，offset 非负，seconds 为 1..30")
-        self.base = relative(path)
+        self.base = relative(path,self.s.exclude_patterns)
         self.level = depth(self.base)
         if self.level>=MAX_DEPTH or max_depth is not None and not 1<=max_depth<=MAX_DEPTH-self.level:
             raise ValueError("深度超出范围，站点最多支持 64 层")
@@ -453,23 +341,29 @@ class Index(Files):
             self.settings = policy(self.db)
             self.cutoff = time.time()-self.settings["ttl"]
             self.set_round(max_depth,restart)
-            sql,values,order = self.filters(mode,query,match,in_path,extension,dirs_only,sort)
+            sql,values,order = self.filters(mode,query,match,in_path,extension,dirs_only,sort,order,bounds_filter)
             result = dict(server=self.server,path=self.base)
-            if mode in ("status","local_status") or offset:
+            job = current_job(self.db)
+            busy = job and job["state"] in ("running","stopping") and not job_id
+            if job and not job_id:
+                result["job"] = job
+            if busy and mode=="refresh" and not rebuild:
+                raise ValueError("该站点正在后台刷新，请用 ftp_index_status 查看进度")
+            if mode in ("status","local_status") or offset or busy and not rebuild:
                 if mode!="local_status":
                     self.listing_for(self.base)
                 result["scanned_now"] = 0
             else:
                 result["scanned_now"] = self.scan(seconds,restart,rebuild)
             info = result["index"] = self.status()
-            if mode not in ("status","local_status") and not offset:
+            if mode not in ("status","local_status") and not offset and not busy:
                 self.save_round(info["pending"])
             if mode in ("files","directories","versions","tree"):
                 args = mode,sql,values,order,match,in_path,offset,limit
                 result.update(self.page(*args))
                 # One retry on a cached first-page miss, never on empty trailing
                 # pages, trees, incomplete builds or a just-completed first scan.
-                if (mode!="tree" and not offset and not result["entries"] and result["next_offset"] is None
+                if (mode!="tree" and not busy and not offset and not result["entries"] and result["next_offset"] is None
                         and not info["pending"] and not result["scanned_now"] and self.settings["on_miss"]):
                     if reserve_miss(self.db,self.base):
                         result["miss_refresh"]="retried"
@@ -481,14 +375,28 @@ class Index(Files):
                     else:
                         result["miss_refresh"]="cooldown"
                 if mode=="versions":
-                    result["note"] = "按标题和文件名后缀推测版本，按版本号、修改时间排序。请核实项目及审批状态。"
-            result["coverage"] = "complete" if info["state"]=="ready" and not result.get("stale_skipped") else "partial"
-            if info["state"]=="missing":
+                    result["note"] = "按 version_group 分组，组内按数字版本、修改时间降序。部分标题可能匹配多个文档，请核实项目及审批状态。"
+                if self.unknown_sql:
+                    result["metadata_unavailable"] = self.missing_metadata(values)
+            if mode=="statistics":
+                result.update(self.summarize(sql,values,group_by,limit,offset,top_n))
+                info = result["index"]
+            partial = info["state"]!="ready" or busy or result.get("stale_skipped") or result.get("metadata_unavailable")
+            result["coverage"] = "partial" if partial else "complete"
+            if result.get("ranking_complete") and result["coverage"]=="partial":
+                result["ranking_complete"] = False
+            if mode=="statistics" and result["coverage"]=="partial":
+                result["note"] += "仅为已收录范围，不能当作全量统计或全站排名。"
+            if busy:
+                result["hint"] = "后台更新中，可用 ftp_index_status 查看任务及待扫目录，结束后请从第一页重新查询。"
+            elif info["state"]=="missing":
                 result["hint"] = "该范围尚未建立索引，请调用 ftp_refresh_index 或从 offset=0 开始搜索。"
             elif info["pending"]:
-                result["hint"] = "索引未完成。用相同范围继续扫描，完成后从 offset=0 重新查。"
+                result["hint"] = "索引未完成，目录数仅为已发现数量。可用 ftp_refresh_index(background=true) 续扫，用 ftp_index_status 查看，结束后从 offset=0 重查。"
             elif result.get("stale_skipped") or info["inaccessible"]:
                 result["hint"] = "部分路径已变化或不可访问。检查权限，必要时 ftp_refresh_index(restart=true)。"
             elif info["skipped"]:
                 result["hint"] = "已跳过受保护名称、无法识别的类型、链接或超出深度限制的条目。"
+            elif result.get("metadata_unavailable"):
+                result["hint"] = "部分文件缺少大小或修改时间，无法完整筛选或排序。请检查服务器提供的目录信息。"
             return result

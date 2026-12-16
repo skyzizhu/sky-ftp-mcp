@@ -88,8 +88,15 @@ class ImplicitFTP(SecureFTP):
 
 
 def entry(name, kind, size=None, modified=None):
-    return dict(name=name, type=kind, size=int(size) if kind == "file" and size is not None else None,
-                modified=modified)
+    length = None
+    if kind=="file" and size is not None:
+        try:
+            length = int(size)
+        except (TypeError,ValueError):
+            pass
+        if length is not None and not 0<=length<2**63:
+            length = None
+    return dict(name=name,type=kind,size=length,modified=modified)
 
 
 def parse_listing(line):

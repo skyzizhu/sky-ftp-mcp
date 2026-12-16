@@ -23,7 +23,7 @@ def test_http(tmp_path):
             async with streamable_http_client(url,http_client=client) as (r,w,_):
                 async with ClientSession(r,w) as session:
                     await session.initialize()
-                    assert len((await session.list_tools()).tools)==19
+                    assert len((await session.list_tools()).tools)==22
                     assert (await session.call_tool("ftp_search_files",{"server":"none","query":"a"})).isError
                     result = await session.call_tool("ftp_list_servers",{})
                     assert not result.isError

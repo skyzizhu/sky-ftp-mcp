@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox,ttk
 
-from . import config,maintenance,search
+from . import config,maintenance,index_db
 
 
 def friendly(exc):
@@ -165,9 +165,9 @@ class IndexPanel(ttk.Frame):
                     q.put(("error","站点已变化，请重新选择。"))
                     return
                 if action=="save":
-                    search.configure(alias,site,*options)
+                    index_db.configure(alias,site,*options)
                 elif action=="clear":
-                    search.clear_local(alias,site)
+                    index_db.clear_local(alias,site)
                 elif action!="load":
                     maintenance.manual(alias,site,action,self.stop,lambda i:q.put(("step",i)))
                 q.put(("done",maintenance.local_status(alias,site)))

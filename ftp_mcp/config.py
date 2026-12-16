@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 HOME = Path(os.getenv("FTP_MCP_HOME") or Path(os.getenv("LOCALAPPDATA") or Path.home()/".config")/"TeamFTP")
 FILE = HOME/"sites.json"
 VAULT = "team-ftp-mcp"
+DEFAULT_EXCLUDES = ("*账号密码*", "*账号和密码*", "*登录密码*", "*密钥*", "*password*", "*credentials*")
 
 
 def parts(path):
@@ -28,7 +29,7 @@ def parts(path):
 
 
 class Site(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(ge=1, le=65535)
     protocol: Literal["ftps", "sftp", "ftp", "ftps-implicit"]
@@ -43,9 +44,12 @@ class Site(BaseModel):
     download: bool = False
     write: bool = False
     delete: bool = False
+    exclude_patterns: tuple[str, ...] = Field(default=DEFAULT_EXCLUDES, max_length=40)
 
     @model_validator(mode="after")
     def check(self):
+        if any(not p or len(p)>128 or re.search(r"[/\\;\x00-\x1f]",p) for p in self.exclude_patterns):
+            raise ValueError("排除规则须为单个名称或通配符，每条最多 128 字，不能含路径分隔符或分号")
         self.tls_sha256 = re.sub(r"[\s:]", "", self.tls_sha256).upper()
         if self.tls_sha256:
             if self.protocol not in ("ftps","ftps-implicit") or not re.fullmatch("[0-9A-F]{64}",self.tls_sha256):
@@ -70,9 +74,16 @@ def sites():
 
 def save(data):
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile("w", encoding="utf8", dir=HOME, delete=False) as f:
-        json.dump({k: v.model_dump() for k, v in data.items()}, f, ensure_ascii=False, indent=2)
-    os.replace(f.name, FILE)
+    f = tempfile.NamedTemporaryFile("w", encoding="utf8", dir=HOME, prefix=".teamftp-", delete=False)
+    try:
+        with f:
+            json.dump({k: v.model_dump() for k, v in data.items()}, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, FILE)
+    except BaseException:
+        Path(f.name).unlink(missing_ok=True)
+        raise
 
 
 def vault():

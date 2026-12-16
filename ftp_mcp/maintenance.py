@@ -7,7 +7,8 @@ import time
 import uuid
 
 from . import config
-from .search import Index, keypath, open_db, policy
+from .search import Index, MAX_DEPTH
+from .index_db import keypath, open_db, policy, active_job, current_job, relative, depth
 from .transport import connect
 
 log = logging.getLogger("ftp_mcp.audit")
@@ -17,6 +18,72 @@ POLL = 15
 
 def local_status(alias,site):
     return Index(site,None,alias).execute("local_status")["index"]
+
+
+def start_refresh(alias,site,path,seconds,restart):
+    """Reserve one on-demand job per local index, even across MCP processes."""
+    path = relative(path,site.exclude_patterns)
+    if depth(path)>=MAX_DEPTH or not 1<=seconds<=30:
+        raise ValueError("目录深度须小于 64，seconds 为 1..30")
+    job_id = uuid.uuid4().hex
+    with closing(open_db(alias,site)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        job = active_job(db)
+        if job:
+            return dict(server=alias,started=False,job=job,hint="已有后台任务，未重复启动。请检查任务路径。")
+        db.execute("INSERT OR REPLACE INTO refresh_job(id,job_id,path,state,updated) VALUES(1,?,?,'running',?)",
+                   (job_id,path,time.time()))
+        job = current_job(db)
+    worker = threading.Thread(target=refresh_loop,args=(alias,site,path,seconds,restart,job_id),
+                              daemon=True,name="ftp-refresh")
+    try:
+        worker.start()
+    except RuntimeError:
+        update_job(alias,site,job_id,"failed",error="启动后台线程失败")
+        raise
+    return dict(server=alias,started=True,job=job,hint="用 ftp_index_status 查询同一路径。保持 MCP 进程运行。")
+
+
+def cancel_refresh(alias,site,job_id):
+    with closing(open_db(alias,site)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        job = active_job(db)
+        if not job or job["job_id"]!=job_id:
+            raise ValueError("任务已结束或标识不匹配，请刷新索引状态")
+        db.execute("UPDATE refresh_job SET state='stopping'")
+        return dict(server=alias,job=current_job(db),hint="当前网络请求结束后停止。已扫描目录会保留。")
+
+
+def update_job(alias,site,job_id,state,error=None):
+    with closing(open_db(alias,site)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        job = active_job(db)
+        if not job or job["job_id"]!=job_id:
+            return False
+        if job["state"]=="stopping":
+            state,error = "cancelled",None
+        db.execute("UPDATE refresh_job SET state=?,updated=?,error=?",(state,time.time(),error))
+        return state=="running"
+
+
+def refresh_loop(alias,site,path,seconds,restart,job_id):
+    try:
+        while True:
+            if config.sites().get(alias)!=site:
+                raise InterruptedError
+            with connect(site) as store:
+                result = Index(site,store,alias).execute("refresh",path=path,seconds=min(5,seconds),
+                                                       restart=restart,job_id=job_id)
+            restart = False
+            state = "running" if result["index"]["pending"] else result["index"]["state"]
+            if not update_job(alias,site,job_id,state):
+                log.info("%r background index %s",alias,state)
+                return
+    except InterruptedError:
+        update_job(alias,site,job_id,"cancelled")
+    except Exception as exc:
+        log.warning("%r background index failed %s",alias,type(exc).__name__)
+        update_job(alias,site,job_id,"failed",error="请检查连接、路径与权限 ("+type(exc).__name__+")")
 
 
 def claim(alias,site):
@@ -31,7 +98,7 @@ def claim(alias,site):
         ticket = uuid.uuid4().hex
         db.execute("BEGIN IMMEDIATE")
         row = policy(db)
-        if not row["interval"] or row["due"]>now:
+        if not row["interval"] or row["due"]>now or active_job(db):
             return None
         db.execute("UPDATE policy SET due=?,ticket=?,last_result='running'",(now+LEASE,ticket))
         return ticket, bool(row["resume"])

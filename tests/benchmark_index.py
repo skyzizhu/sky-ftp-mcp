@@ -38,6 +38,13 @@ def benchmark():
             assert len(result["entries"])==1 and store.calls==2
         assert len(measure("versions",query="项目0987-验收方案52.docx")["entries"])==1
         assert len(measure("files",query="验收",path="/项目0987",limit=100)["entries"])==100
+        stats=measure("statistics",group_by="directory",limit=10,top_n=5)
+        assert stats["files"]==100000 and stats["known_bytes"]==5050000
+        assert stats["next_offset"]==10 and stats["ranking_complete"]
+        assert [f["size"] for f in stats["largest"]]==[100]*5
+        assert store.calls==6
+        result=measure("files",query="验收",min_size=100,sort="size",limit=5)
+        assert result["entries"]==stats["largest"]
 
 
 if __name__=="__main__":

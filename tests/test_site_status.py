@@ -167,6 +167,30 @@ def test_permissions_apply_only_after_save(ui, monkeypatch, tmp_path):
     assert not ui.permission_boxes["delete"].instate(["selected"])
 
 
+def test_sensitive_rules_roundtrip(ui,monkeypatch):
+    from tkinter import ttk
+    @contextmanager
+    def dial(site,secret):
+        yield Mock()
+    monkeypatch.setattr(setup,"connect",dial)
+    assert ui.v["exclude_patterns"].get().split(";")==list(config.DEFAULT_EXCLUDES)
+    ui.edit_excludes()
+    win=next(w for w in ui.root.winfo_children() if isinstance(w,tk.Toplevel))
+    widgets=win.winfo_children()[0].winfo_children()
+    editor=next(w for w in widgets if isinstance(w,tk.Text))
+    editor.insert("end","\n*财务*")
+    next(w for w in widgets if isinstance(w,ttk.Button) and w.cget("text")=="确定").invoke()
+    assert not setup.sites()
+    ui.persist()
+    until(ui,lambda:"连接成功" in ui.status.get())
+    saved=setup.sites()["demo"]
+    assert saved.exclude_patterns==config.DEFAULT_EXCLUDES+("*财务*",)
+    ui.reset()
+    ui.pick.set("demo")
+    ui.select()
+    assert ui.matches_saved("demo",saved) and ui.v["exclude_patterns"].get().endswith("*财务*")
+
+
 def test_late_result_is_discarded(ui,monkeypatch):
     gate=threading.Event()
     @contextmanager

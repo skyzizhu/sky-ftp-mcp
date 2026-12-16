@@ -1,7 +1,7 @@
 from copy import deepcopy
 import ftplib
 import pytest
-from ftp_mcp import config, search
+from ftp_mcp import config, search, index_db, versions
 from ftp_mcp.transport import entry
 
 
@@ -93,7 +93,7 @@ def test_permissions_and_metadata(data):
     with pytest.raises(PermissionError):
         run("files",query="方案")
     for field,new in [("user","someone"),("host","new.invalid"),("secret_id","0"*32),("root","/r/A")]:
-        assert search.keypath("one",site)!=search.keypath("one",site.model_copy(update={field:new}))
+        assert index_db.keypath("one",site)!=index_db.keypath("one",site.model_copy(update={field:new}))
     with pytest.raises(ValueError):
         run("files",query="x",path="../")
     with pytest.raises(PermissionError):
@@ -102,7 +102,7 @@ def test_permissions_and_metadata(data):
 
 def test_refresh_and_ttl(data,monkeypatch):
     store,run,site=data
-    search.configure("one",site,15,False,0)
+    index_db.configure("one",site,15,False,0)
     run("refresh")
     store.data["/r/空"].append(entry("新增.doc","file"))
     assert not paths(run("files",query="新增"))
@@ -131,12 +131,21 @@ def test_resume_and_invalidate(data,monkeypatch):
             break
     assert result["coverage"]=="complete"
     store.data["/r/A"].append(entry("新方案.md","file"))
-    search.invalidate("one",site,["/A/新方案.md"])
+    index_db.invalidate("one",site,["/A/新方案.md"])
     assert run("status")["index"]["pending"]==1
     assert paths(run("files",query="新方案"))==["/A/新方案.md"]
     store.data["/r"]=[r for r in store.data["/r"] if r["name"]!="A"]
-    search.invalidate("one",site,["/A"])
+    index_db.invalidate("one",site,["/A"])
     assert paths(run("files",query="方案"))==["/AB/方案V100.docx"]
+
+
+def test_moving_parent_of_scoped_index(data):
+    store,run,site=data
+    run("refresh",path="/A/甲")
+    assert run("local_status")["index"]["files"]==3
+    index_db.invalidate("one",site,["/A","/new/A"])
+    assert run("local_status")["index"]["files"]==0
+    assert run("local_status",path="/A/甲")["index"]["state"]=="missing"
 
 
 def test_scan_round_longer_than_ttl(data,monkeypatch):
@@ -215,7 +224,7 @@ def test_external_move_and_delete(data):
 
 def test_policy_ttl_rebuild_clear(data,monkeypatch):
     store,run,site=data
-    search.configure("one",site,2,False,15)
+    index_db.configure("one",site,2,False,15)
     assert run("refresh")["index"]["ttl_seconds"]==120
     later=search.time.time()+121
     monkeypatch.setattr(search.time,"time",lambda:later)
@@ -226,13 +235,13 @@ def test_policy_ttl_rebuild_clear(data,monkeypatch):
     with pytest.raises(PermissionError):
         run("refresh",rebuild=True)
     assert run("local_status")["index"]["files"]==6
-    search.clear_local("one",site)
+    index_db.clear_local("one",site)
     info=run("local_status")["index"]
     assert info["files"]==0 and info["state"]=="missing" and info["schedule_seconds"]==0
     assert info["ttl_seconds"]==120 and not info["refresh_on_miss"]
     for ttl,period in [(0,15),(15,4),(1441,0),(5,1441)]:
         with pytest.raises(ValueError):
-            search.configure("one",site,ttl,True,period)
+            index_db.configure("one",site,ttl,True,period)
 
 
 def test_due_claim_and_cancellation(data,monkeypatch):
@@ -241,7 +250,7 @@ def test_due_claim_and_cancellation(data,monkeypatch):
     clock=[10000.0]
     monkeypatch.setattr(search.time,"time",lambda:clock[0])
     assert not m.claim("one",site)
-    search.configure("one",site,15,True,5)
+    index_db.configure("one",site,15,True,5)
     assert not m.claim("one",site)
     clock[0]+=301
     token,resume=m.claim("one",site)
@@ -255,7 +264,7 @@ def test_due_claim_and_cancellation(data,monkeypatch):
     assert other!=token
     with pytest.raises(InterruptedError):
         run("refresh",ticket=token)
-    search.configure("one",site,15,True,0)
+    index_db.configure("one",site,15,True,0)
     with pytest.raises(InterruptedError):
         run("refresh",ticket=other)
     m.finish("one",site,other,"failed")
@@ -271,7 +280,7 @@ def test_schedule_updates_even_with_long_ttl(data,monkeypatch):
     monkeypatch.setattr(search.time,"time",lambda:clock[0])
     monkeypatch.setattr(config,"sites",lambda:{"one":site})
     monkeypatch.setattr(m,"connect",lambda s:nullcontext(store))
-    search.configure("one",site,60,False,5)
+    index_db.configure("one",site,60,False,5)
     run("refresh")
     store.data["/r/空"].append(entry("会议资料.doc","file"))
     assert not paths(run("files",query="会议"))
@@ -284,3 +293,203 @@ def test_schedule_updates_even_with_long_ttl(data,monkeypatch):
     m.tick("one",site)
     assert run("local_status")["index"]["last_scheduled_result"]=="failed"
     assert not m.claim("one",site)
+
+
+def test_revision_prefix_and_title_fragments(data):
+    store,run,_=data
+    title="示范园区能耗监测技术规范"
+    labels=["1.0.0","1.0.1","1.0.2","1.0.2","1.0.3","1.0.10"]
+    names=[f"{v} 《{title}》{extra}.docx" for v,extra in
+           zip(labels,["",""," 甲组"," 甲组 0121"," 乙组",""])]
+    store.data["/r/A"] += [entry(n,"file") for n in names]
+    for q in ["能耗监测",title,names[0],"1.0.0 "+title,"《"+title+"》"]:
+        hits=run("versions",query=q)["entries"]
+        assert [h["version_hint"].split()[0] for h in hits]==list(reversed(labels))
+        assert {h["version_group"] for h in hits}=={title}
+        assert hits[0]["match_basis"]==("partial_title" if q=="能耗监测" else "exact_title")
+    store.data["/r/A"] += [entry("项目42-能耗监测-v2.docx","file"),entry(title+".pdf","file")]
+    run("refresh",restart=True)
+    assert len(run("versions",query=title,match="exact")["entries"])==7
+    assert len(run("versions",query=names[0])["entries"])==6
+    assert {r["version_group"] for r in run("versions",query="能耗监测")["entries"]}=={title,"项目42能耗监测"}
+    store.data["/r/A"].append(entry("A-"+title+".pdf","file"))
+    assert run("versions",query=title,limit=1,restart=True)["entries"][0]["match_basis"]=="exact_title"
+    assert versions.file_fields("《规范》1.2.3.docx")[1:3]==("规范","1.2.3")
+    assert versions.file_fields("20260201-规范-定稿.pdf")[1:3]==("规范","20260201 定稿")
+    assert versions.file_fields("文件.7z")[0]=="7z"
+
+
+def test_upgrade_in_place_without_crawl(data):
+    from contextlib import closing
+    store,run,site=data
+    store.data["/r/A"].append(entry("1.0.1 《服务指南》 甲.docx","file",5,"20260101160000"))
+    index_db.configure("one",site,31,False,60)
+    run("refresh")
+    with closing(index_db.open_db("one",site)) as db,db:
+        db.execute("PRAGMA user_version=0")
+        db.execute("UPDATE items SET family='old',tag='',verkey='',modified='20260101160000' WHERE size=5")
+        db.execute("UPDATE items SET name='PASSWORD.txt',path='/PASSWORD.txt' WHERE size=100")
+        db.execute("UPDATE items SET name='账号和密码',path='/账号和密码' WHERE path='/空'")
+        db.execute("UPDATE dirs SET path='/账号和密码' WHERE path='/空'")
+    store.calls.clear()
+    info=run("local_status")["index"]
+    assert not store.calls and info["ttl_seconds"]==31*60 and info["schedule_seconds"]==3600
+    assert info["files"]==6 and info["pending"]==0 and info["skipped"]==2
+    result=run("versions",query="服务指南")
+    assert result["scanned_now"]==0 and result["entries"][0]["version_hint"]=="1.0.1"
+    with closing(index_db.open_db("one",site)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0]==1
+        assert not db.execute("SELECT * FROM dirs WHERE path='/账号和密码'").fetchone()
+        assert not db.execute("SELECT * FROM items WHERE path='/PASSWORD.txt'").fetchone()
+
+
+def test_filters_time_size_and_stable_order(data):
+    store,run,_=data
+    store.data["/r/空"] = [
+        entry("A.log","file",4,"20261201000000.900"),
+        entry("B.log","file",4,"2026-12-01T08:00:01+08:00"),
+        entry("C.log","file",0,"20261130235959"),
+        entry("D.log","file",None,"bad timestamp")]
+    def logs(**opts):
+        return [x["name"] for x in run("files",query=".log",**opts)["entries"]]
+    assert logs(sort="size")==["A.log","B.log","C.log","D.log"]
+    assert logs(sort="size",order="asc")==["C.log","A.log","B.log","D.log"]
+    assert logs(sort="modified")==["B.log","A.log","C.log","D.log"]
+    assert logs(sort="name",order="desc")==["D.log","C.log","B.log","A.log"]
+    assert logs(min_size=4,max_size=4,modified_after="2026-12-01",
+                modified_before="2026-12-01T08:00:01+08:00")==["A.log"]
+    assert logs(max_size=0)==["C.log"]
+    assert logs(modified_before="2026-12-01")==["C.log"]
+    filtered=run("statistics",query="log",modified_before="2026-12-01",top_n=1)
+    assert filtered["metadata_unavailable"]==1 and filtered["coverage"]=="partial"
+    assert filtered["files"]==1 and not filtered["ranking_complete"]
+    for opts in [dict(min_size=-1),dict(max_size=2**63),dict(max_size=4,min_size=5),
+                 dict(modified_before="bad"),dict(modified_after="2026-02-30"),
+                 dict(modified_before="2026-01-01",modified_after="2026-01-01"),
+                 dict(sort="invalid"),dict(order="invalid")]:
+        with pytest.raises(ValueError):
+            logs(**opts)
+    store.data["/r/空"][0]["size"]=100
+    result=run("files",query=".log",max_size=4)
+    assert result["stale_skipped"]==1 and result["coverage"]=="partial"
+    assert all(r["size"]<=4 for r in result["entries"])
+
+
+def test_statistics_whole_index_even_with_group_pagination(data):
+    store,run,_=data
+    big=856*1024**2
+    store.data["/r/A/甲"].append(entry("深层.pptx","file",big,"20261231235959"))
+    store.data["/r"] += [entry("甲.ppt","file",None),entry("乙.pptx","file",2,"2026-05-02T03:30:00Z")]
+    result=run("statistics",limit=1,top_n=2)
+    assert result["files"]==9 and result["known_bytes"]==big+267
+    assert result["unknown_size"]==1 and result["unknown_modified"]==2
+    assert result["next_offset"]==1 and result["groups"][0]["bucket"]=="docx"
+    assert result["empty_directories"]==1
+    assert [x["size"] for x in result["largest"]]==[big,120] and not result["ranking_complete"]
+    assert run("statistics",offset=1,limit=1)["files"]==9
+    result=run("statistics",group_by="directory",extension="ppt,pptx")
+    assert [(g["bucket"],g["files"]) for g in result["groups"]]==[("/",2),("/A",1)]
+    result=run("statistics",group_by="month",path="/A",min_size=100,top_n=1)
+    assert result["files"]==2 and result["ranking_complete"]
+    assert result["largest"][0]["path"]=="/A/甲/深层.pptx"
+    assert [g["bucket"] for g in result["groups"]]==["2026-07","2026-12"]
+    assert run("statistics",group_by="size")["groups"][0]["bucket"]=="<1 MiB"
+    assert run("statistics",query="方案",modified_after="2026-06-01",extension="docx")["files"]==3
+    assert run("statistics",path="/空",group_by="none")["files"]==0
+    assert run("statistics",path="/A",group_by="directory")["groups"][0]["bucket"]=="/A/甲"
+    store.data["/r/A/甲"]=PermissionError()
+    result=run("statistics",restart=True,top_n=2)
+    assert result["coverage"]=="partial" and not result["ranking_complete"]
+    assert result["empty_directories"]==1 and result["index"]["inaccessible"]==1
+
+
+def test_excluded_names_and_subtrees(data,tmp_path):
+    from ftp_mcp.files import Files
+    store,run,site=data
+    blocked=["账号和密码.txt","登录密码.xlsx","PrOd-PASSWORD.csv","Credentials.zip","密钥备份","账号密码"]
+    store.data["/r"] += [entry(name,"file",10) for name in blocked]
+    store.data["/r"] += [entry("凭据","dir")]
+    store.data["/r/凭据"]=[entry("清单.md","file",1)]
+    store.data["/r/A"] += [entry("secret.key","file",5)]
+    site.local=str(tmp_path)
+    fs=Files(site,store)
+    assert fs.listing("/","all",0,100)["skipped"]==len(blocked)
+    for name in blocked:
+        with pytest.raises(PermissionError):
+            fs.read("/"+name,"utf-8")
+        with pytest.raises(PermissionError):
+            fs.transfer("copy","/"+name,False,False,True)
+    with pytest.raises(PermissionError):
+        fs.transfer("copy","/A",False,True,True)
+    assert run("statistics")["files"]==7
+    old=index_db.keypath("one",site)
+    site.exclude_patterns+=("凭据",)
+    assert old!=index_db.keypath("one",site)
+    store.calls.clear()
+    assert run("statistics")["files"]==6 and "/r/凭据" not in store.calls
+    assert not run("files",query="清单")["entries"]
+    with pytest.raises(PermissionError):
+        run("statistics",path="/凭据")
+    with pytest.raises(PermissionError):
+        fs.lookup("/凭据/清单.md")
+    with pytest.raises(PermissionError):
+        fs.lookup("/凭据","new")
+    with pytest.raises(PermissionError):
+        fs.delete("/A","dir")
+    with pytest.raises(ValueError):
+        config.Site(**dict(site.model_dump(),exclude_patterns=["a/b"]))
+
+
+def test_background_progress_dedup_cancel_and_resume(data,monkeypatch):
+    import threading
+    import time
+    from contextlib import nullcontext,closing
+    from ftp_mcp import maintenance as m
+    store,run,site=data
+    monkeypatch.setattr(config,"sites",lambda:{"one":site})
+    monkeypatch.setattr(m,"connect",lambda s:nullcontext(store))
+    entered,release=threading.Event(),threading.Event()
+    original=store.list
+    def slow(path):
+        if path=="/r/A":
+            entered.set()
+            assert release.wait(8)
+        return original(path)
+    def wait_done():
+        for _ in range(100):
+            res=run("local_status")
+            if res["job"]["state"] not in ("running","stopping"):
+                return res
+            time.sleep(.03)
+        pytest.fail("job did not finish")
+    store.list=slow
+    start=m.start_refresh("one",site,"/",2,True)
+    try:
+        assert start["started"] and entered.wait(5)
+        duplicate=m.start_refresh("one",site,"/A",1,True)
+        token=start["job"]["job_id"]
+        assert not duplicate["started"] and duplicate["job"]["job_id"]==token
+        progress=run("local_status")
+        assert progress["index"]["processed_directories"]==1 and progress["index"]["pending"]==4
+        partial=run("statistics",top_n=5)
+        assert partial["coverage"]=="partial" and not partial["ranking_complete"]
+        with pytest.raises(ValueError):
+            m.cancel_refresh("one",site,"stale")
+        assert m.cancel_refresh("one",site,token)["job"]["state"]=="stopping"
+    finally:
+        release.set()
+    cancelled=wait_done()
+    assert cancelled["job"]["state"]=="cancelled" and cancelled["job"]["scanned"]==1
+    assert m.start_refresh("one",site,"/",1,False)["started"]
+    done=wait_done()
+    assert done["job"]["state"]=="ready" and done["job"]["scanned"]==5
+    assert done["index"]["files"]==6 and done["coverage"]=="complete"
+    store.data["/r"]=PermissionError("private error")
+    m.start_refresh("one",site,"/",1,True)
+    failed=wait_done()["job"]
+    assert failed["state"]=="failed" and "private error" not in failed["error"]
+    with closing(index_db.open_db("one",site)) as db,db:
+        db.execute("UPDATE refresh_job SET updated=1,state='running'")
+    assert run("local_status")["job"]["state"]=="interrupted"
+    index_db.clear_local("one",site)
+    assert "job" not in run("local_status")

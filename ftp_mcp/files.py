@@ -1,29 +1,35 @@
 import io
+from fnmatch import fnmatchcase
 import os
+import re
 from pathlib import Path
 import stat
+import unicodedata
 from uuid import uuid4
 
+from . import config
 from .config import parts
+from .streams import UploadReader, download
 
 MAX_ITEMS = 5000
 MAX_BYTES = 2 * 1024**3
 READ_LIMIT = 65536
 
 
-def checked(path):
+def checked(path, patterns=()):
     names = parts(path)
     for name in names:
-        n = name.casefold()
+        n = unicodedata.normalize("NFKC",name).casefold()
         if (n in {".git", ".ssh", ".aws", ".gnupg", ".codex", ".vscode", ".cursor", ".claude",
                   "id_rsa", "id_ecdsa", "id_ed25519", ".npmrc", ".netrc"}
-                or n.startswith((".env", ".teamftp-")) or n.endswith((".pem",".key",".pfx",".p12",".ppk"))):
+                or n.startswith((".env", ".teamftp-")) or n.endswith((".pem",".key",".pfx",".p12",".ppk"))
+                or any(fnmatchcase(n,unicodedata.normalize("NFKC",p).casefold()) for p in patterns)):
             raise PermissionError("受保护的名称")
     return names
 
 
-def child(name):
-    if checked(name) != [name]:
+def child(name, patterns=()):
+    if checked(name,patterns) != [name]:
         raise ValueError("目录项名称无效")
     return name
 
@@ -31,7 +37,7 @@ def child(name):
 def local_path(site, path):
     if not site.local:
         raise PermissionError("请设置本地传输目录")
-    names = checked(path)
+    names = checked(path,site.exclude_patterns)
     if path.startswith("/") or not names:
         raise ValueError("请使用本地相对路径和明确的目标名称")
     root = Path(site.local).resolve(strict=True)
@@ -47,8 +53,15 @@ def local_path(site, path):
         if (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400
                 or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or st.st_nlink > 1 and stat.S_ISREG(st.st_mode)):
             raise PermissionError("不允许链接、重解析点或特殊文件")
-    if not current.resolve().is_relative_to(root):
+    resolved = current.resolve()
+    if not resolved.is_relative_to(root):
         raise PermissionError("超出传输目录")
+    home = config.HOME.resolve()
+    if resolved.is_relative_to(home):
+        relative = resolved.relative_to(home)
+        if (not relative.parts or relative.parts[0].casefold()=="index-v1"
+                or relative.name.casefold().startswith(("sites.json","audit.log"))):
+            raise PermissionError("不可传输 MCP 配置、日志或索引")
     return current
 
 
@@ -70,6 +83,18 @@ class Files:
     def __init__(self, site, store):
         self.s, self.t = site, store
         self.cache = {}
+        self.changed = set()
+
+    def mark_changed(self,remote):
+        """Record site-relative paths at the point of mutation, including partial writes."""
+        path = remote[len(self.s.root.rstrip("/")):]
+        # One new directory covers all descendants of a recursive upload.
+        parent = path.rpartition("/")[0]
+        while parent:
+            if parent in self.changed:
+                return
+            parent = parent.rpartition("/")[0]
+        self.changed.add(path)
 
     def rows(self, path, refresh=False):
         if refresh or path not in self.cache:
@@ -77,7 +102,7 @@ class Files:
         return self.cache[path]
 
     def lookup(self, path, mode="any", parents=False):
-        names = checked(path)
+        names = checked(path,self.s.exclude_patterns)
         if not names and mode not in ("dir", "any"):
             raise PermissionError("禁止对站点根目录执行此操作")
         base = self.s.root
@@ -94,6 +119,7 @@ class Files:
                     raise FileExistsError("目标已存在，禁止覆盖")
                 return full, None
             if not item and parents and want == "dir":
+                self.mark_changed(full)
                 self.t.mkdir(full)
                 item = table[name] = {"name":name, "type":"dir"}
             if not item:
@@ -105,9 +131,20 @@ class Files:
 
     def listing(self, path, kind, offset, limit):
         base, _ = self.lookup(path, "dir")
-        rows = sorted((x for x in self.rows(base).values() if kind in ("all", x["type"])),
-                      key=lambda x:(x["type"],x["name"]))
-        return dict(entries=rows[offset:offset+limit], total=len(rows),
+        # Keep the raw cache intact for collision checks, temporary uploads and non-empty folders.
+        rows = []
+        skipped = 0
+        for item in self.rows(base).values():
+            if kind not in ("all",item["type"]):
+                continue
+            try:
+                child(item["name"],self.s.exclude_patterns)
+            except (ValueError,PermissionError):
+                skipped += 1
+                continue
+            rows.append(item)
+        rows.sort(key=lambda x:(x["type"],x["name"]))
+        return dict(entries=rows[offset:offset+limit], total=len(rows),skipped=skipped,
                     next_offset=offset+limit if offset+limit < len(rows) else None)
 
     def read(self, path, encoding):
@@ -132,13 +169,18 @@ class Files:
         temp_name = ".teamftp-"+uuid4().hex
         tmp = join(parent, temp_name)
         try:
-            self.t.put(tmp, stream)
+            reader = UploadReader(stream,size)
+            self.t.put(tmp, reader)
+            if reader.remaining:
+                raise ValueError("上传未完成")
             table = self.rows(parent, refresh=True)
             if temp_name not in table or table[temp_name]["size"] not in (None, size):
                 raise IOError("上传临时文件校验失败")
             self.lookup(path, "new")
+            self.mark_changed(dest)
             self.t.rename(tmp, dest)
             table[name] = dict(table.pop(temp_name), name=name)
+            return reader.digest.hexdigest()
         except Exception:
             try:
                 self.t.remove(tmp, "file")
@@ -154,6 +196,7 @@ class Files:
         else:
             dest, _ = self.lookup(path, "new", parents)
             if kind == "dir":
+                self.mark_changed(dest)
                 self.t.mkdir(dest)
                 parent, name = dest.rsplit("/", 1)
                 self.rows(parent or "/")[name] = {"name":name,"type":"dir"}
@@ -161,22 +204,41 @@ class Files:
                 self.upload(path, io.BytesIO(), 0)
         return dict(path=path, type=kind)
 
-    def rename(self, source, target):
-        src, _ = self.lookup(source, "existing")
-        dst, _ = self.lookup(target, "new")
-        if dst.startswith(src+"/"):
-            raise ValueError("不能移入自身子目录")
-        self.t.rename(src, dst)
-        return dict(path=target)
+    def move(self, source, destination_dir, dry_run=True):
+        names = checked(source,self.s.exclude_patterns)
+        if not names:
+            raise PermissionError("禁止移动站点根目录")
+        if not destination_dir.strip():
+            raise ValueError("请明确指定目标目录，移入站点根目录时填写 /")
+        folder = "/"+"/".join(checked(destination_dir,self.s.exclude_patterns))
+        return self.rename(source,join(folder,names[-1]),dry_run)
 
-    def delete(self, path, kind):
+    def rename(self, source, target, dry_run=False):
+        src, item = self.lookup(source, "existing")
+        dst, _ = self.lookup(target, "new")
+        if item["type"]=="dir" and dst.startswith(src+"/"):
+            raise ValueError("不能移入自身子目录")
+        if not dry_run:
+            self.mark_changed(src)
+            self.mark_changed(dst)
+            self.t.rename(src, dst)
+        return dict(source=source,path=target,type=item["type"],dry_run=dry_run)
+
+    def delete(self, path, kind, dry_run=False):
+        if not checked(path,self.s.exclude_patterns):
+            raise PermissionError("禁止删除站点根目录")
         dest, _ = self.lookup(path, kind)
         if kind == "dir" and self.rows(dest):
             raise PermissionError("仅可删除空目录")
+        if dry_run:
+            return dict(path=path,type=kind,dry_run=True)
+        self.mark_changed(dest)
         self.t.remove(dest, kind)
-        return dict(deleted=path)
+        return dict(deleted=path,dry_run=False)
 
-    def transfer(self, local, remote, up, directory, dry_run):
+    def transfer(self, local, remote, up, directory, dry_run, expected_sha256=""):
+        if expected_sha256 and (up or directory or not re.fullmatch(r"[a-fA-F0-9]{64}",expected_sha256)):
+            raise ValueError("下载单个文件时 SHA-256 应为 64 位十六进制数")
         # Preflight the entire source tree before writing anything.
         todo, seen = [], set()
         total = 0
@@ -211,7 +273,7 @@ class Files:
                 else:
                     entries = ((x["name"], x["type"] == "dir") for x in self.rows(src).values())
                 for n, sub in entries:
-                    child(n)
+                    child(n,self.s.exclude_patterns)
                     plan(join(lp,n), join(rp,n), sub, depth+1)
 
         if not checked(remote):
@@ -231,27 +293,16 @@ class Files:
                     with loc.open("rb") as f:
                         if os.fstat(f.fileno()).st_size != size:
                             raise ValueError("本地源文件大小已改变")
-                        self.upload(rp, f, size)
+                        digest = self.upload(rp, f, size)
                     count += size
             elif folder:
                 loc.mkdir(parents=True)
             else:
                 loc.parent.mkdir(parents=True, exist_ok=True)
                 src, _ = self.lookup(rp, "file")
-                with loc.open("xb") as f:
-                    def sink(chunk):
-                        nonlocal count
-                        count += len(chunk)
-                        if count > MAX_BYTES:
-                            raise ValueError("超过传输大小上限")
-                        f.write(chunk)
-                    try:
-                        self.t.get(src, sink)
-                        if size is not None and f.tell() != size:
-                            raise IOError("下载大小校验失败")
-                    except Exception:
-                        f.close()
-                        loc.unlink(missing_ok=True)
-                        raise
+                received,digest = download(self.t,src,loc,size,MAX_BYTES-count,expected_sha256.lower())
+                count += received
+        if not directory:
+            result["sha256"] = digest
         result["bytes"] = count
         return result
