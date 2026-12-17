@@ -128,6 +128,81 @@ def test_save_test_and_recheck(ui,monkeypatch):
     assert "待测试" in ui.status.get() and "失败" not in ui.status.get()
 
 
+def test_password_preview_is_never_submitted(ui,monkeypatch):
+    @contextmanager
+    def dial(site,secret):
+        assert secret=="fixture-only"
+        yield Mock()
+    monkeypatch.setattr(setup,"connect",dial)
+    entry,button=ui.password_entry,ui.password_button
+    assert entry.cget("show")=="*"
+    button.invoke()
+    assert not entry.cget("show") and entry.get()=="fixture-only"
+    ui.test()
+    until(ui,lambda:"连接成功" in ui.status.get())
+    assert entry.cget("show")=="*" and entry.get()=="fixture-only"
+    ui.persist()
+    until(ui,lambda:"连接成功" in ui.status.get())
+    ui.tabs.select(0)
+    ui.root.update()
+    saved=setup.sites()["demo"]
+    revision=ui.revision
+    assert entry.get()=="********" and entry.cget("show")=="*"
+    assert not ui.v["pw"].get()
+    button.invoke()
+    assert entry.get()=="fixture-only" and not entry.cget("show")
+    assert ui.details()[2]=="" and ui.matches_saved("demo",saved)
+    button.invoke()
+    assert entry.get()=="********" and entry.cget("show")=="*"
+    assert ui.revision==revision and "连接成功" in ui.status.get()
+    button.invoke()
+    ui.tabs.select(1)
+    ui.root.update()
+    assert entry.get()=="********" and "fixture-only" not in ui.password_preview.get()
+    ui.persist()
+    until(ui,lambda:"连接成功" in ui.status.get())
+    assert setup.sites()["demo"].secret_id==saved.secret_id
+    setup.vault().set_password.assert_called_once()
+    assert "fixture-only" not in config.FILE.read_text("utf8")
+    button.invoke()
+    ui.v["host"].set("other.invalid")
+    assert not entry.get() and entry.cget("show")=="*"
+    with pytest.raises(ValueError,match="请填写密码"):
+        ui.details()
+    ui.select()
+    ui.edit_password()
+    entry.insert(0,"********")
+    assert ui.details()[2]=="********"
+    ui.reset()
+    assert not entry.get() and entry.cget("show")=="*"
+
+
+def test_saved_password_access_and_site_switch(ui,monkeypatch):
+    site=config.Site(protocol="ftps",host="localhost",port=21,user="me",secret_id="a"*32)
+    env=site.model_copy(update={"secret_id":"","password_env":"TEST_FTP_SECRET"})
+    setup.save({"demo":site,"other":env})
+    ui.reset()
+    ui.pick.set("demo")
+    ui.select()
+    assert not ui.v["download"].get() and not ui.v["write"].get()
+    setup.vault().get_password.assert_not_called()
+    setup.vault().get_password.side_effect=ValueError("private backend error")
+    ui.password_button.invoke()
+    assert "private backend error" not in str(setup.messagebox.showerror.call_args)
+    assert ui.password_entry.cget("show")=="*"
+    setup.vault().get_password.side_effect=None
+    ui.password_button.invoke()
+    assert ui.password_entry.get()=="fixture-only"
+    monkeypatch.setenv("TEST_FTP_SECRET","not-for-display")
+    ui.pick.set("other")
+    ui.select()
+    ui.password_button.invoke()
+    assert ui.password_entry.get()=="********" and ui.password_entry.cget("show")=="*"
+    assert ui.details()[1].password_env=="TEST_FTP_SECRET"
+    ui.reset()
+    assert [ui.v[k].get() for k in ("download","write","delete")]==[True,True,False]
+
+
 def test_permissions_apply_only_after_save(ui, monkeypatch, tmp_path):
     from ftp_mcp import server
 
@@ -144,23 +219,24 @@ def test_permissions_apply_only_after_save(ui, monkeypatch, tmp_path):
         site, = server.ftp_list_servers()["servers"]
         return tuple(site[key] for key in keys)
 
-    assert permissions() == (False, False, False)
+    assert permissions() == (True, True, False)
     ui.tabs.select(0)
     for key in keys:
         box = ui.permission_boxes[key]
         assert box.cget("style") == "Permission.TCheckbutton"
         box.invoke()
-        assert box.instate(["selected"]) and ui.v[key].get()
+        assert box.instate(["selected"]) == ui.v[key].get() == (key=="delete")
     ui.test()
     until(ui, lambda: "连接成功" in ui.status.get())
     assert "未保存" in ui.status.get()
-    assert permissions() == (False, False, False)
+    assert permissions() == (True, True, False)
     ui.persist()
     until(ui, lambda: "连接成功" in ui.status.get())
-    assert permissions() == (True, True, True)
+    assert permissions() == (False, False, True)
     ui.tabs.select(0)
-    ui.permission_boxes["delete"].invoke()
-    assert permissions() == (True, True, True)
+    for key in keys:
+        ui.permission_boxes[key].invoke()
+    assert permissions() == (False, False, True)
     ui.persist()
     until(ui, lambda: "连接成功" in ui.status.get())
     assert permissions() == (True, True, False)
@@ -254,7 +330,11 @@ def test_index_panel(ui,monkeypatch):
     until(ui,lambda:panel.bound is not None and not panel.busy)
     assert "尚未建立" in panel.summary.get()
     assert panel.ttl.get()=="15" and panel.on_miss.get() and not panel.schedule.get()
+    for box in (panel.miss,panel.auto):
+        assert box.cget("style")=="Permission.TCheckbutton"
+    assert panel.miss.instate(["selected"]) and not panel.auto.instate(["selected"])
     panel.auto.invoke()
+    assert panel.auto.instate(["selected"])
     panel.interval.set("3")
     panel.save()
     assert "整数分钟" in panel.notice.get()
@@ -275,3 +355,25 @@ def test_index_panel(ui,monkeypatch):
     until(ui,lambda:not panel.busy)
     assert "尚未建立" in panel.summary.get() and not panel.schedule.get()
     assert ui.pick.get()=="demo" and panel.ttl.get()=="10"
+
+
+def test_mapping_dialog(ui, monkeypatch):
+    from ftp_mcp import terms
+    monkeypatch.setattr(setup.filedialog, "askopenfilename", lambda **kwargs: "demo.xlsx")
+    demo = terms.Vocabulary([(2, ["AA", "公司甲"])])
+    monkeypatch.setattr(terms, "read_excel", lambda path: demo)
+    ui.edit_terms()
+    def children(widget):
+        for w in widget.winfo_children():
+            yield w
+            yield from children(w)
+    win = next(w for w in ui.root.winfo_children() if isinstance(w, tk.Toplevel))
+    buttons = {w.cget("text"): w for w in children(win) if isinstance(w, setup.ttk.Button)}
+    buttons["导入 Excel…"].invoke()
+    assert terms.load() is None
+    setup.messagebox.askyesno.return_value = True
+    buttons["导入 Excel…"].invoke()
+    assert terms.load().rows == demo.rows
+    buttons["清除映射"].invoke()
+    assert terms.load() is None
+    buttons["关闭"].invoke()

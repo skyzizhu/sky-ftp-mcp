@@ -6,6 +6,7 @@ import ftplib
 import re
 import time
 
+from . import terms
 from .files import Files, child, join
 from .index_db import (
     active_job, bounds, current_job, depth, drop_branch, open_db, policy, relative,
@@ -189,6 +190,8 @@ class Index(Files):
                     last_scheduled_result=self.settings["last_result"] or None)
 
     def filters(self,mode,query,match,in_path,extension,dirs_only,sort,order,bounds_filter):
+        # Expand only the search expression. Never rewrite an operation path or an index row.
+        self.group_field = "family"
         clauses = [self.within]
         values = list(self.within_params)
         if mode!="tree" or dirs_only:
@@ -198,10 +201,20 @@ class Index(Files):
             if "/" in query or "\\" in query:
                 raise ValueError("请将文件名和搜索目录分别传入 filename 和 path")
             stem,extension = split_title(fold(query))
+            if self.vocabulary:
+                self.labels = {}
+                stem = self.vocabulary.rewrite(stem, capture=self.labels)
+                if "\x01" in stem:
+                    self.mapped = True
+                    def mapped_family(name):
+                        raw, _ = split_title(name)
+                        return family_parts(self.vocabulary.rewrite(raw, restrict=self.labels))[0]
+                    self.db.create_function("cc_family", 1, mapped_family, deterministic=True)
+                    self.group_field = "cc_family(folded)"
             self.family,_,_ = family_parts(stem)
             if not self.family:
                 raise ValueError("请提供文件名或标题")
-            clauses.append("family=?" if match=="exact" else "instr(family,?)>0")
+            clauses.append("family=?" if match=="exact" else f"instr({self.group_field},?)>0")
             values.append(self.family)
         elif mode!="tree" and query:
             needle = fold(query)
@@ -214,8 +227,15 @@ class Index(Files):
                 self.db.create_function("wildcard",1,lambda value:fnmatch.fnmatchcase(value,needle))
                 clauses.append("wildcard("+field+")")
             else:
+                if self.vocabulary:
+                    rewritten = self.vocabulary.rewrite(needle)
+                    if "\x01" in rewritten:
+                        self.mapped = True
+                        needle = rewritten
+                        self.db.create_function("cc_terms", 1, self.vocabulary.rewrite, deterministic=True)
                 for term in needle.split():
-                    clauses.append("instr("+field+",?)>0")
+                    column = f"cc_terms({field})" if "\x01" in term else field
+                    clauses.append("instr("+column+",?)>0")
                     values.append(term)
         if extension:
             extensions = sorted({fold(t.strip().lstrip(".")) for t in extension.split(",")} - {""})
@@ -235,7 +255,7 @@ class Index(Files):
             self.unknown_sql = " AND ".join([*clauses,sort+" IS NULL"])
         order = ordering(sort,order)
         if mode=="versions":
-            order = "(family=?) DESC,family,verkey DESC,modified DESC,path"
+            order = f"({self.group_field}=?) DESC,{self.group_field},verkey DESC,modified DESC,path"
             values.append(self.family)
         return " AND ".join(clauses),values,order
 
@@ -243,7 +263,7 @@ class Index(Files):
         # SQLite may otherwise prefer a full ordered path scan for LIMIT.
         hint = (" INDEXED BY families" if mode=="versions" else
                 " INDEXED BY names" if match=="exact" and not in_path else "")
-        rows = self.db.execute("SELECT path,kind,depth,tag,family,size,modified FROM items"+hint+" WHERE "+sql+
+        rows = self.db.execute(f"SELECT path,kind,depth,tag,{self.group_field} AS family,size,modified FROM items"+hint+" WHERE "+sql+
                                " ORDER BY "+order+" LIMIT ? OFFSET ?",(*values,limit+1,offset)).fetchall()
         return self.verify(rows,mode,offset,limit)
 
@@ -268,7 +288,7 @@ class Index(Files):
             hit = dict(live,path=r["path"],depth=r["depth"]-self.level)
             if mode=="versions":
                 hit["version_hint"] = r["tag"] or None
-                hit["version_group"] = r["family"]
+                hit["version_group"] = (self.vocabulary.display_group(r["family"], self.labels) if self.mapped else r["family"])
                 hit["match_basis"] = "exact_title" if self.family==r["family"] else "partial_title"
             hits.append(hit)
         return dict(entries=hits,offset=offset,next_offset=offset+verified if len(rows)>verified else None,
@@ -310,10 +330,15 @@ class Index(Files):
     def execute(self,mode,path="/",query="",match="contains",in_path=False,extension="",
                 offset=0,limit=50,sort="path",max_depth=None,dirs_only=False,seconds=AUTO_SECONDS,restart=False,
                 rebuild=False,ticket=None,order="auto",min_size=None,max_size=None,
-                modified_after="",modified_before="",group_by="extension",top_n=0,job_id=None):
+                modified_after="",modified_before="",group_by="extension",top_n=0,job_id=None,use_mapping=True):
         self.ticket = ticket
         self.job_id = job_id
         query = query.strip()
+        if "\x01" in query:
+            raise ValueError("关键词中含非法控制字符")
+        self.mapped = False
+        eligible = bool(query) and mode in ("files", "directories", "statistics", "versions")
+        self.vocabulary = terms.load() if eligible and use_mapping and match == "contains" else None
         if len(query)>256 or mode in ("files","directories","versions") and not query:
             raise ValueError("请输入 1 至 256 字的文件名、关键词或通配符")
         if not 0<=top_n<=100:
@@ -343,6 +368,9 @@ class Index(Files):
             self.set_round(max_depth,restart)
             sql,values,order = self.filters(mode,query,match,in_path,extension,dirs_only,sort,order,bounds_filter)
             result = dict(server=self.server,path=self.base)
+            if eligible:
+                result["term_mapping"] = ("applied" if self.mapped else "literal" if not use_mapping or
+                                          match != "contains" else "unmatched" if self.vocabulary else "not_configured")
             job = current_job(self.db)
             busy = job and job["state"] in ("running","stopping") and not job_id
             if job and not job_id:

@@ -38,7 +38,11 @@ async def verify(tmp,protocol,port,pin="",tls_sha256=""):
         env.pop("SSL_CERT_FILE")
     cmd=[os.environ["TEST_EXE"],"--mcp"] if "TEST_EXE" in os.environ else [sys.executable,"-m","ftp_mcp.server"]
     async with stdio_client(StdioServerParameters(command=cmd[0],args=cmd[1:],env=env)) as (r,w):
-        async with ClientSession(r,w) as session:
+        from mcp.types import ElicitResult
+        async def approve(ctx, params):
+            assert "/archive/data" in params.message
+            return ElicitResult(action="accept", content={"confirm": True})
+        async with ClientSession(r,w,elicitation_callback=approve) as session:
             await session.initialize()
             if pin:
                 result=await session.call_tool("ftp_list",{"server":"badpin"})
@@ -53,8 +57,11 @@ async def verify(tmp,protocol,port,pin="",tls_sha256=""):
             assert not result.isError,result.content
             assert json.loads(result.content[0].text)["entries"][0]["path"]=="/data"
             (tmp/"remote"/"archive").mkdir()
-            result=await session.call_tool("ftp_move",dict(server="demo",source="/data",
-                                                            destination_dir="/archive",dry_run=False))
+            move=dict(server="demo",source="/data",destination_dir="/archive")
+            plan=await session.call_tool("ftp_move",move)
+            assert not plan.isError
+            result=await session.call_tool("ftp_move",dict(move, dry_run=False,
+                                              preview_id=json.loads(plan.content[0].text)["preview_id"]))
             assert not result.isError,result.content
             assert (tmp/"remote"/"archive"/"data").read_bytes()==b"test data"
     assert (local/"out").read_bytes()==b"test data"
@@ -110,7 +117,7 @@ def test_ftps(tmp_path,protocol,pinned):
             assert expiry==cert.not_valid_after_utc.date().isoformat()
             assert not seen
         asyncio.run(verify(tmp_path,protocol,port,tls_sha256=fingerprint))
-        assert seen==["tester"]*4
+        assert seen==["tester"]*5  # separate move preview and execution
     finally:
         server.close_all()
 
@@ -159,7 +166,7 @@ def test_sftp(tmp_path):
         sock.bind(("127.0.0.1",0))
         sock.listen()
         def serve():
-            for i in range(5):
+            for i in range(6):  # includes rejected pin and separate move preview
                 conn,_=sock.accept()
                 t=ssh.Transport(conn)
                 t.add_server_key(key)

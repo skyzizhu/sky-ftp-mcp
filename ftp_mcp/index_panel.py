@@ -62,9 +62,11 @@ class IndexPanel(ttk.Frame):
         self.save_button=ttk.Button(settings,text="保存策略",style="Save.TButton",command=self.save)
         self.save_button.grid(row=0,column=3,sticky="e")
         settings.columnconfigure(2,weight=1)
-        self.miss=ttk.Checkbutton(settings,text="搜索无结果时补查一次，同一目录每分钟最多一次",variable=self.on_miss)
+        self.miss=ttk.Checkbutton(settings,text=" 搜索无结果时补查一次，同一目录每分钟最多一次",
+                                  variable=self.on_miss,style="Permission.TCheckbutton")
         self.miss.grid(row=1,column=0,columnspan=4,sticky="w",pady=4)
-        self.auto=ttk.Checkbutton(settings,text="定时更新",variable=self.schedule,command=self.enable)
+        self.auto=ttk.Checkbutton(settings,text=" 定时更新",variable=self.schedule,command=self.enable,
+                                  style="Permission.TCheckbutton")
         self.auto.grid(row=2,column=0,sticky="w")
         self.period=ttk.Combobox(settings,textvariable=self.interval,width=6,values=(5,15,30,60,120,360,720,1440))
         self.period.grid(row=2,column=1,padx=6,sticky="w")

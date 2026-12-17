@@ -69,7 +69,14 @@ def test_stdio(tmp_path):
     async def check():
         cmd,*args = command()
         async with stdio_client(StdioServerParameters(command=cmd,args=args,env=env)) as (r,w):
-            async with ClientSession(r,w) as session:
+            from mcp.types import ElicitResult
+            prompts = []
+            async def approve(ctx, params):
+                assert "demo" in params.message
+                prompts.append(params.message)
+                return ElicitResult(action="accept", content={"confirm": True})
+
+            async with ClientSession(r,w,elicitation_callback=approve) as session:
                 assert (await session.initialize()).serverInfo.name=="CC Team FTP"
                 tools = await session.list_tools()
                 assert len(tools.tools)==22
@@ -83,6 +90,13 @@ def test_stdio(tmp_path):
                     assert "test-only" not in str(result)
                     if not fail:
                         return json.loads(result.content[0].text)
+                async def execute(name, **kw):
+                    preview = await call(name, **kw)
+                    assert preview["dry_run"] and not preview["executed"]
+                    before = len(prompts)
+                    result = await call(name, **kw, dry_run=False, preview_id=preview["preview_id"])
+                    assert len(prompts) == before + 1 and result["executed"]
+                    return result
                 assert len((await call("list_servers"))["servers"])==2
                 assert (await call("test_connection"))["entries"]==0
                 assert (await call("index_status"))["index"]["state"]=="missing"
@@ -93,14 +107,18 @@ def test_stdio(tmp_path):
                 assert (await call("search_files",query="空"))["entries"][0]["path"]=="/项目/sub/空"
                 assert (await call("search_directories",query="项目"))["entries"][0]["path"]=="/项目"
                 assert (await call("get_tree",path="/项目",max_depth=1))["entries"][0]["depth"]==1
-                await call("rename",source="/项目/sub/空",target="/项目/新")
+                await call("rename",True,source="/项目/sub/空",target="/项目/新",dry_run=False)
+                assert (base/"项目/sub/空").exists()
+                await execute("rename",source="/项目/sub/空",target="/项目/新")
                 assert not (await call("search_files",query="空"))["entries"]
                 assert (await call("search_files",query="新"))["entries"][0]["path"]=="/项目/新"
                 assert (await call("stat",path="/项目/新"))["size"]==0
                 assert (await call("list",path="/项目",kind="dir"))["total"]==1
                 await call("delete",True,path="/项目",kind="dir")
-                await call("delete",path="/项目/sub",kind="dir")
-                await call("delete",path="/项目/新",kind="file")
+                await execute("delete",path="/项目/sub",kind="dir")
+                await call("delete",True,path="/项目/新",kind="file",dry_run=False)
+                assert (base/"项目/新").exists()
+                await execute("delete",path="/项目/新",kind="file")
                 assert not (await call("search_files",query="新"))["entries"]
                 uploaded=await call("upload_file",local_path="测试.txt",remote_path="/项目/t")
                 digest=hashlib.sha256((local/"测试.txt").read_bytes()).hexdigest()
@@ -118,7 +136,7 @@ def test_stdio(tmp_path):
                 await call("delete",True,path="/",kind="dir")
                 await call("upload_directory",local_path="目录",remote_path="/tree")
                 assert not (base/"tree").exists()
-                await call("upload_directory",local_path="目录",remote_path="/tree",dry_run=False)
+                await execute("upload_directory",local_path="目录",remote_path="/tree")
                 assert (await call("search_files",query="bl*",match="glob"))["entries"][0]["size"]==len(binary)
                 await call("search_files",True,query="blob",path="../")
                 await call("search_files",True,query="blob",limit=1000)
@@ -148,8 +166,15 @@ def test_stdio(tmp_path):
                 added=await call("search_files",query="交付")
                 assert added["miss_refresh"]=="retried"
                 assert added["entries"][0]["path"]=="/外部新增/交付.docx"
+                (tmp_path/"term-map.json").write_text(json.dumps([["TESTAB","外部新增","测试别名"]]),encoding="utf8")
+                mapped=await call("search_files",query="TESTAB 交付",in_path=True)
+                assert mapped["term_mapping"]=="applied" and mapped["entries"]==added["entries"]
+                found=await call("search_directories",query="测试别名")
+                assert found["entries"][0]["path"]=="/外部新增"
+                literal=await call("search_files",query="TESTAB 交付",in_path=True,use_mapping=False)
+                assert literal["term_mapping"]=="literal" and not literal["entries"]
                 assert (await call("search_files",query="不存在"))["miss_refresh"]=="cooldown"
-                await call("download_directory",local_path="copy",remote_path="/tree",dry_run=False)
+                await execute("download_directory",local_path="copy",remote_path="/tree")
                 assert (local/"copy/blob").read_bytes()==binary
                 assert (local/"copy/空").is_dir()
                 assert (await call("move",source="/项目/t",destination_dir="/tree"))["path"]=="/tree/t"
@@ -159,17 +184,17 @@ def test_stdio(tmp_path):
                 await call("move",True,source="/tree",destination_dir="/不存在",dry_run=False)
                 await call("move",True,source="/",destination_dir="/项目",dry_run=False)
                 await call("move",True,source="/tree",destination_dir="/项目/t",dry_run=False)
-                await call("move",source="/项目/t",destination_dir="/tree",dry_run=False)
+                await execute("move",source="/项目/t",destination_dir="/tree")
                 assert (base/"tree/t").is_file() and not (base/"项目/t").exists()
                 await call("create_file",path="/项目/t")
                 await call("move",True,source="/tree/t",destination_dir="/项目",dry_run=False)
                 assert (base/"项目/t").stat().st_size==0 and (base/"tree/t").stat().st_size>0
                 assert (await call("move",source="/tree/",destination_dir="/项目/"))["dry_run"]
-                assert (await call("move",source="/tree",destination_dir="/项目",dry_run=False))["type"]=="dir"
+                assert (await execute("move",source="/tree",destination_dir="/项目"))["type"]=="dir"
                 assert (base/"项目/tree/空").is_dir() and not (base/"tree").exists()
                 moved=await call("search_files",query="blob")
                 assert [item["path"] for item in moved["entries"]]==["/项目/tree/blob"]
-                assert (await call("move",source="/项目/tree",destination_dir="/",dry_run=False))["path"]=="/tree"
+                assert (await execute("move",source="/项目/tree",destination_dir="/"))["path"]=="/tree"
                 assert (await call("delete",path="/tree/blob",kind="file",dry_run=True))["dry_run"]
                 assert (await call("rename",source="/tree/blob",target="/tree/new",dry_run=True))["dry_run"]
                 assert (base/"tree/blob").read_bytes()==binary and not (base/"tree/new").exists()

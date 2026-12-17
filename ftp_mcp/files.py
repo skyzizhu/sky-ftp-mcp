@@ -8,6 +8,7 @@ import unicodedata
 from uuid import uuid4
 
 from . import config
+from .approval import fingerprint
 from .config import parts
 from .streams import UploadReader, download
 
@@ -60,7 +61,7 @@ def local_path(site, path):
     if resolved.is_relative_to(home):
         relative = resolved.relative_to(home)
         if (not relative.parts or relative.parts[0].casefold()=="index-v1"
-                or relative.name.casefold().startswith(("sites.json","audit.log"))):
+                or relative.name.casefold().startswith(("sites.json","audit.log","term-map.json"))):
             raise PermissionError("不可传输 MCP 配置、日志或索引")
     return current
 
@@ -84,6 +85,13 @@ class Files:
         self.s, self.t = site, store
         self.cache = {}
         self.changed = set()
+        self.snapshot = None
+        self.verify_plan = None
+
+    def check_plan(self, metadata):
+        self.snapshot = fingerprint(metadata)
+        if self.verify_plan:
+            self.verify_plan(self.snapshot)
 
     def mark_changed(self,remote):
         """Record site-relative paths at the point of mutation, including partial writes."""
@@ -213,23 +221,25 @@ class Files:
         folder = "/"+"/".join(checked(destination_dir,self.s.exclude_patterns))
         return self.rename(source,join(folder,names[-1]),dry_run)
 
-    def rename(self, source, target, dry_run=False):
+    def rename(self, source, target, dry_run=True):
         src, item = self.lookup(source, "existing")
         dst, _ = self.lookup(target, "new")
         if item["type"]=="dir" and dst.startswith(src+"/"):
             raise ValueError("不能移入自身子目录")
+        self.check_plan(item)
         if not dry_run:
             self.mark_changed(src)
             self.mark_changed(dst)
             self.t.rename(src, dst)
         return dict(source=source,path=target,type=item["type"],dry_run=dry_run)
 
-    def delete(self, path, kind, dry_run=False):
+    def delete(self, path, kind, dry_run=True):
         if not checked(path,self.s.exclude_patterns):
             raise PermissionError("禁止删除站点根目录")
-        dest, _ = self.lookup(path, kind)
+        dest, item = self.lookup(path, kind)
         if kind == "dir" and self.rows(dest):
             raise PermissionError("仅可删除空目录")
+        self.check_plan(item)
         if dry_run:
             return dict(path=path,type=kind,dry_run=True)
         self.mark_changed(dest)
@@ -240,7 +250,7 @@ class Files:
         if expected_sha256 and (up or directory or not re.fullmatch(r"[a-fA-F0-9]{64}",expected_sha256)):
             raise ValueError("下载单个文件时 SHA-256 应为 64 位十六进制数")
         # Preflight the entire source tree before writing anything.
-        todo, seen = [], set()
+        todo, seen, manifest = [], set(), []
         total = 0
 
         def plan(lp, rp, folder, depth=0):
@@ -266,6 +276,9 @@ class Files:
             total += size or 0
             if total > MAX_BYTES:
                 raise ValueError("单次传输上限为 2 GiB")
+            if directory:
+                modified = loc.stat().st_mtime_ns if up else info.get("modified")
+                manifest.append((lp, rp, folder, size, modified))
             todo.append((lp, rp, folder, size))
             if folder:
                 if up:
@@ -279,6 +292,8 @@ class Files:
         if not checked(remote):
             raise PermissionError("请指定远程文件名或目录名")
         plan(local, remote, directory)
+        if directory:
+            self.check_plan(sorted(manifest))
         result = dict(files=sum(not x[2] for x in todo), directories=sum(x[2] for x in todo),
                       known_bytes=total, dry_run=dry_run)
         if dry_run:

@@ -20,6 +20,7 @@ from .transport import connect, inspect_certificate
 DEFAULT_FORMAT = "通用 · JSON"
 FORMATS = ["Codex · TOML", DEFAULT_FORMAT, "VS Code · JSON", "启动命令"]
 PORT = {"ftps":21,"sftp":22,"ftps-implicit":990,"ftp":21}
+LOGIN_FIELDS = ("host","port","user","protocol","pin","tls_sha256")
 
 
 def documents_folder():
@@ -115,6 +116,7 @@ class App:
         ttk.Label(head,text=APP_NAME,font=("Segoe UI",17,"bold")).pack(side="left")
         ttk.Label(head,text="  /   MCP 连接设置",style="Note.TLabel").pack(side="left")
         ttk.Button(head,text="从 FileZilla 导入…",command=self.load_xml).pack(side="right")
+        ttk.Button(head,text="术语映射…",command=self.edit_terms).pack(side="right",padx=6)
         self.revision = 0
         self.results = {}
         self.status = tk.StringVar()
@@ -135,7 +137,7 @@ class App:
             ttk.Label(form,text=label).grid(row=row,column=col,sticky="w",pady=3)
             var = self.v[key] = tk.StringVar()
             if values is None:
-                widget = ttk.Entry(form,textvariable=var,width=23,show="*" if key=="pw" else "")
+                widget = ttk.Entry(form,textvariable=var,width=23)
             else:
                 widget = ttk.Combobox(form,textvariable=var,width=20,values=values,state="readonly")
             widget.grid(row=row,column=col+1,columnspan=span,sticky="ew",padx=5,pady=3)
@@ -152,7 +154,24 @@ class App:
         field("host","主机",2)
         field("port","端口",2,2)
         field("user","用户名",3)
-        field("pw","密码",3,2)
+        ttk.Label(form,text="密码").grid(row=3,column=2,sticky="w")
+        password_row = ttk.Frame(form,padding=0)
+        password_row.grid(row=3,column=3,sticky="ew",padx=5,pady=3)
+        password_row.columnconfigure(0,weight=1)
+        self.v["pw"] = tk.StringVar()
+        # A preview never enters the form values used by details(), save or probe.
+        self.password_preview = tk.StringVar()
+        self.saved_site = None
+        self.password_entry = ttk.Entry(password_row,textvariable=self.v["pw"],width=14,
+                                        show="*",exportselection=False)
+        self.password_entry.grid(row=0,column=0,sticky="ew")
+        self.password_button = ttk.Button(password_row,text="显示",width=4,
+                                          command=self.toggle_password)
+        self.password_button.grid(row=0,column=1,padx=(5,0))
+        self.password_entry.bind("<FocusIn>",self.edit_password)
+        self.password_entry.bind("<FocusOut>",self.mask_password)
+        tabs.bind("<<NotebookTabChanged>>",self.mask_password,add="+")
+        root.bind("<FocusOut>",lambda e: self.mask_password() if e.widget is root else None,add="+")
         field("root","远程根目录",4)
         field("encoding","FTP 编码",4,2,values=["utf-8","gb18030"])
         self.v["pin"] = tk.StringVar()
@@ -192,7 +211,7 @@ class App:
                 access, text=" "+label, variable=var, style="Permission.TCheckbutton")
             box.pack(side="left",padx=4)
         ttk.Label(form,text="勾选或取消权限后，点击「保存并接入 Agent」，下次调用即生效。「测试连接」不会保存。\n"
-                 "默认只允许列举和读取。密码存入系统凭据库，已保存的密码可留空沿用。\n"
+                 "新站点默认允许下载和写入，删除需单独开启。密码由系统保管，留空沿用已存密码。\n"
                  "ftps 为显式 TLS，ftps-implicit 为隐式 TLS。普通 ftp 会明文传输。\n"
                  "FTPS 指纹可留空，自签名证书请点「测试连接」核对。SFTP 使用主机指纹或 known_hosts。",
                  style="Note.TLabel",justify="left").grid(row=8,column=0,columnspan=4,sticky="w",pady=5)
@@ -211,6 +230,8 @@ class App:
         self.root.bind("<Destroy>",lambda event: self.index_panel.stop.set() if event.widget==root else None,add="+")
         for var in self.v.values():
             var.trace_add("write",self.changed)
+        for key in ("pick","name",*LOGIN_FIELDS):
+            self.v[key].trace_add("write",self.mask_password)
         self.reset()
         if self.pick["values"]:
             self.pick.current(0)
@@ -381,11 +402,57 @@ class App:
         ttk.Button(panel,text="取消",command=win.destroy).pack(side="right",padx=6)
         win.grab_set()
 
+    def saved_login(self):
+        site = self.saved_site
+        return (site is not None and (site.secret_id or site.password_env)
+                and self.pick.get() == self.v["name"].get()
+                and all(self.v[k].get()==str(getattr(site,k)) for k in LOGIN_FIELDS))
+
+    def edit_password(self,*_):
+        # Clicking an existing credential starts a replacement, never appends to it.
+        if self.password_preview.get():
+            self.password_preview.set("")
+            self.password_entry.configure(textvariable=self.v["pw"],show="*",state="normal")
+            self.password_button.configure(text="显示",state="normal")
+
+    def mask_password(self,*_):
+        saved = not self.v["pw"].get() and self.saved_login()
+        preview = saved and not self.password_entry.instate(["focus"])
+        self.password_preview.set("********" if preview else "")
+        self.password_entry.configure(
+            textvariable=self.password_preview if preview else self.v["pw"],
+            show="*", state="readonly" if preview else "normal")
+        self.password_button.configure(text="显示",
+            state="disabled" if preview and self.saved_site.password_env else "normal")
+
+    def toggle_password(self):
+        if not self.password_entry.cget("show"):
+            self.mask_password()
+            return
+        if not self.v["pw"].get() and self.saved_login():
+            # Never reveal arbitrary environment variables from a hand-edited config.
+            if self.saved_site.password_env:
+                return
+            try:
+                value = password(self.saved_site)
+            except Exception:
+                self.mask_password()
+                messagebox.showerror("无法显示密码","无法读取已保存的密码，请重新输入。",parent=self.root)
+                return
+            self.password_button.focus_set()
+            self.password_preview.set(value)
+            self.password_entry.configure(textvariable=self.password_preview,state="readonly")
+        self.password_entry.configure(show="")
+        self.password_button.configure(text="隐藏")
+
     def reset(self):
+        self.saved_site = None
+        self.mask_password()
         self.pick["values"] = list(sites())
         for k,v in self.v.items():
             v.set(False if isinstance(v,tk.BooleanVar) else "")
-        for k,v in dict(root="/",protocol="ftps",port=21,encoding="utf-8",local=str(self.default_local)).items():
+        for k,v in dict(root="/",protocol="ftps",port=21,encoding="utf-8",local=str(self.default_local),
+                        download=True,write=True).items():
             self.v[k].set(v)
         self.v["exclude_patterns"].set(";".join(DEFAULT_EXCLUDES))
         self.show_status("新站点   ·   待测试")
@@ -393,6 +460,7 @@ class App:
     def select(self):
         name = self.pick.get()
         s = sites()[name]
+        self.saved_site = None
         self.v["name"].set(name)
         self.v["pw"].set("")
         for k,value in s.model_dump().items():
@@ -400,6 +468,8 @@ class App:
                 self.v[k].set(";".join(value) if k=="exclude_patterns" else value)
         if not s.local:
             self.v["local"].set(str(self.default_local))
+        self.saved_site = s
+        self.mask_password()
         last = self.results.get(name)
         if last and last[0]==s:
             self.show_status(last[1],last[2])
@@ -434,6 +504,67 @@ class App:
             open_folder(path)
         except (ValueError, OSError, RuntimeError) as exc:
             messagebox.showerror("无法打开目录", str(exc), parent=self.root)
+
+    def edit_terms(self):
+        from . import config, terms
+        win = tk.Toplevel(self.root)
+        win.title("术语映射 · 本机检索")
+        win.transient(self.root)
+        panel = ttk.Frame(win, padding=20)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="用代号、全称或别名查找原件", style="Title.TLabel").pack(anchor="w")
+        status = tk.StringVar()
+        ttk.Label(panel, textvariable=status, wraplength=440).pack(anchor="w", pady=10)
+        ttk.Label(panel, text=(
+            "导入 Excel 的活动工作表，使用「映射词」「名词1」和可选的「名词2」。"
+            "不会保存简介，也不会同步到 RAG。请使用公司认可的版本。\n\n"
+            "对当前 Windows 用户的所有站点生效。普通检索会匹配同组写法，"
+            "Agent 可以看到实际文件名和路径。精确查找、通配符和文件操作不替换路径。"),
+            style="Note.TLabel", wraplength=440, justify="left").pack(anchor="w")
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill="x", pady=(18, 0))
+        target = config.HOME / terms.FILE
+
+        def refresh():
+            try:
+                current = terms.load()
+                status.set("已启用 · " + current.summary if current else "未导入，当前按原词检索")
+            except ValueError:
+                status.set("映射表不可用，请重新导入或清除。")
+            clear.configure(state="normal" if target.exists() else "disabled")
+
+        def choose():
+            path = filedialog.askopenfilename(title="选择专有名词映射表", parent=win,
+                                              filetypes=[("Excel 工作簿", "*.xlsx")])
+            if not path:
+                return
+            try:
+                table = terms.read_excel(path)
+                if messagebox.askyesno("确认导入", f"检测到 {table.summary}。\n"
+                        "确认将这份对照表保存在本机并替换现有映射？", parent=win):
+                    terms.save(table)
+                    refresh()
+                    self.show_status("已导入术语映射，下次搜索生效。")
+            except terms.InvalidMap as exc:
+                messagebox.showerror("未导入", str(exc), parent=win)
+            except OSError:
+                messagebox.showerror("未导入", "无法保存，请检查配置目录权限。", parent=win)
+
+        def remove():
+            if messagebox.askyesno("清除映射", "仅清除当前用户的本机映射，保留 Excel 原表、站点和索引。继续？",
+                                   parent=win, default="no"):
+                try:
+                    target.unlink(missing_ok=True)
+                    refresh()
+                except OSError:
+                    messagebox.showerror("无法清除", "请检查配置目录权限。", parent=win)
+
+        ttk.Button(buttons, text="导入 Excel…", command=choose, style="Save.TButton").pack(side="left")
+        clear = ttk.Button(buttons, text="清除映射", command=remove)
+        clear.pack(side="left", padx=8)
+        ttk.Button(buttons, text="关闭", command=win.destroy).pack(side="right")
+        refresh()
+        win.grab_set()
 
     def load_xml(self):
         path = filedialog.askopenfilename(title="选择 FileZilla 导出的 XML 或 sitemanager.xml",
@@ -494,7 +625,7 @@ class App:
         if pw and any(c in pw for c in "\r\n\0"):
             raise ValueError("密码包含无效字符")
         if not pw:
-            if not old or any(getattr(s,k)!=getattr(old,k) for k in ("host","port","user","protocol","pin","tls_sha256")):
+            if not old or any(getattr(s,k)!=getattr(old,k) for k in LOGIN_FIELDS):
                 raise ValueError("新站点或连接信息变化后请填写密码")
             s.secret_id,s.password_env = old.secret_id,old.password_env
         if s.protocol == "ftp" and not messagebox.askyesno("明文 FTP","账号、密码和文件均会以明文传输。仍要继续吗？"):
@@ -502,6 +633,7 @@ class App:
         return alias,s,pw,old
 
     def test(self):
+        self.mask_password()
         try:
             data = self.details()
             if not data:
@@ -542,6 +674,7 @@ class App:
                 q.put(msg.replace(secret,"***") if secret else msg)
 
         def finish(result,tone):
+            self.mask_password()
             stamp = datetime.now().strftime("%H:%M:%S")
             text = f"{prefix}   ·   {result}   ·   {stamp}"
             if saved:
@@ -584,6 +717,7 @@ class App:
                         self.show_status("指纹保存失败，请重新选择站点","error")
                         messagebox.showerror("指纹保存失败",str(exc))
                         return
+                    self.saved_site = records[alias]
                     self.v["tls_sha256"].set(digest)
                     self.probe(alias,records[alias],saved=True)
                 else:
@@ -611,6 +745,7 @@ class App:
                 messagebox.showwarning("凭据清理","旧凭据未清理，请在系统凭据库中查找 "+VAULT+"."+old.secret_id)
 
     def persist(self):
+        self.mask_password()
         try:
             data = self.details()
             if not data:
@@ -656,6 +791,11 @@ def main():
         root.withdraw()
         app = App(root)
         root.update_idletasks()
+        app.reset()
+        assert app.password_entry.cget("show") == "*"
+        assert [app.v[key].get() for key in ("download","write","delete")] == [True,True,False]
+        assert all(box.cget("style")=="Permission.TCheckbutton"
+                   for box in (app.index_panel.miss,app.index_panel.auto))
         assert app.path_box.get("1.0","end-1c") == launch_spec()[0]
         if getattr(sys,"frozen",False):
             assert launch_spec()==(sys.executable,["--mcp"])

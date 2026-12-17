@@ -23,6 +23,7 @@ htmlcov/
 .env
 .env.*
 sites.json
+term-map.json
 sites.*.json
 !sites.example.json
 sitemanager.xml
