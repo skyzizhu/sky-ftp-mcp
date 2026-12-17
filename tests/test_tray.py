@@ -33,8 +33,18 @@ def test_tray_lifecycle(tmp_path,monkeypatch):
     gui, wc = tray.gui, tray.wc
     errors = []
     root.report_callback_exception = lambda *args: errors.append(args)
-    confirm = Mock(return_value=False)
-    monkeypatch.setattr(tray.messagebox, "askyesno", confirm)
+    notify = Mock(wraps=gui.Shell_NotifyIcon)
+    copy_icon = Mock(wraps=gui.CopyIcon)
+    monkeypatch.setattr(gui,"Shell_NotifyIcon",notify)
+    monkeypatch.setattr(gui,"CopyIcon",copy_icon)
+
+    def tray_present():
+        # NIM_MODIFY succeeds only if Explorer actually has this tray icon.
+        try:
+            gui.Shell_NotifyIcon(gui.NIM_MODIFY,(handler.hwnd,1,0))
+        except gui.error:
+            return False
+        return True
 
     def wait_for(predicate):
         deadline = time.monotonic()+3
@@ -47,15 +57,31 @@ def test_tray_lifecycle(tmp_path,monkeypatch):
     def close_window():
         root.tk.call(root.protocol("WM_DELETE_WINDOW"))
         assert root.state()=="withdrawn" and app.in_tray
+        assert tray_present()
 
     exited = False
     try:
         assert handler.start()
-        assert handler.ensure_icon()
         hwnd = handler.hwnd
+        root.deiconify()
+        root.update()
+        handler.reinstall()
+        notify.assert_not_called()
+        assert not tray_present()
+        root.iconify()
+        root.update()
+        assert root.state()=="iconic" and not tray_present()
+        root.deiconify()
+        root.update()
+        top = gui.GetParent(root.winfo_id())
+        taskbar_icon = (gui.SendMessage(top,wc.WM_GETICON,wc.ICON_BIG,0)
+                        or gui.GetClassLong(top,wc.GCL_HICON))
         app.toggle_password()
         assert not app.password_entry.cget("show")
         close_window()
+        copy_icon.assert_called_once_with(taskbar_icon)
+        added = [args.args[1] for args in notify.call_args_list if args.args[0]==gui.NIM_ADD]
+        assert len(added)==1 and added[0][4]==handler.icon
         assert app.password_entry.cget("show")=="*"
         assert app.v["pw"].get()=="test-value"
         assert not config.FILE.exists()
@@ -67,26 +93,30 @@ def test_tray_lifecycle(tmp_path,monkeypatch):
             second.close()
         wait_for(lambda: pending.called)
         assert app.v["name"].get()=="edited" and not app.in_tray
+        assert not tray_present()
         assert app.pending_check is None
         close_window()
         gui.Shell_NotifyIcon(gui.NIM_DELETE,(hwnd,1))
         gui.PostMessage(hwnd,gui.RegisterWindowMessage("TaskbarCreated"),0,0)
-        wait_for(lambda: bool(handler.pending))
-        wait_for(lambda: not handler.pending)
+        wait_for(tray_present)
         assert app.in_tray
         gui.PostMessage(hwnd,tray.NOTIFY,1,wc.WM_LBUTTONDBLCLK)
         wait_for(lambda: not app.in_tray)
-        assert root.state()=="normal"
+        assert root.state()=="normal" and not tray_present()
         with monkeypatch.context() as patch:
             patch.setattr(handler, "ensure_icon", lambda:False)
             handler.hide()
-            assert confirm.called and not app.in_tray
+            root.update()
+            assert root.state()=="iconic" and not app.in_tray and not tray_present()
+            root.deiconify()
+            root.update()
         close_window()
         monkeypatch.setattr(gui, "SetForegroundWindow", Mock())
         menu = Mock(side_effect=[tray.OPEN,tray.EXIT])
         monkeypatch.setattr(gui, "TrackPopupMenu",menu)
         gui.PostMessage(hwnd,tray.NOTIFY,1,wc.WM_RBUTTONUP)
         wait_for(lambda: not app.in_tray)
+        assert not tray_present()
         close_window()
         gui.PostMessage(hwnd,tray.NOTIFY,1,wc.WM_RBUTTONUP)
         wait_for(app.index_panel.stop.is_set)
@@ -97,3 +127,4 @@ def test_tray_lifecycle(tmp_path,monkeypatch):
         if not exited:
             root.destroy()
     assert not gui.IsWindow(hwnd)
+    assert not app.in_tray

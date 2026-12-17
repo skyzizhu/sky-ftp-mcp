@@ -15,7 +15,7 @@ Windows 使用 PyInstaller 单文件构建。launcher 根据参数分流，无�
 | search、metadata、versions | 扫描和复核、日期与大小筛选、统计、版本候选 | 查询范围、缺失字段、分页与部分覆盖 |
 | index_db、maintenance | SQLite 迁移和失效、后台任务、定时调度 | 旧库升级、跨进程任务协调、停止和恢复 |
 | config、setup、index_panel | 配置和系统凭据、站点设置、Agent 接入、索引管理 | 保存失败恢复、过期异步结果、表单与服务一致 |
-| tray、app_icon | Windows 设置窗口单实例、托盘事件、图标 | 按会话和配置目录隔离。原生消息仅入队，由 Tk 主循环处理。关闭隐藏、再次启动恢复、右键退出清理。服务与自检不注册托盘 |
+| tray、app_icon | Windows 设置窗口单实例、托盘事件、图标 | 原生消息仅入队，由 Tk 主循环处理。仅关闭隐藏时注册托盘，复制 Tk 窗口图标，恢复或退出时注销。app_icon 仅供 EXE 文件使用。服务与自检不注册托盘 |
 
 ## 扩展和故障定位
 

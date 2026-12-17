@@ -4,7 +4,6 @@ from contextlib import suppress
 import hashlib
 import os
 import time
-from tkinter import messagebox
 
 import win32api
 import win32con as wc
@@ -13,7 +12,6 @@ import win32gui as gui
 import winerror
 
 from . import APP_NAME, config
-from .app_icon import icon_bitmap
 
 NOTIFY = wc.WM_APP + 1
 RESTORE = wc.WM_APP + 2
@@ -59,13 +57,27 @@ class SettingsTray:
         # A hidden top-level window also receives Explorer's restart broadcast.
         self.hwnd = gui.CreateWindow(self.name, APP_NAME, 0, 0, 0, 0, 0,
                                      0, 0, self.instance, None)
-        self.icon = gui.CreateIconFromResource(icon_bitmap(), True)
-        self.ensure_icon()
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.root.after(100, self.dispatch)
         return True
 
     def ensure_icon(self):
+        if not self.app.in_tray:
+            return False
+        if not self.icon:
+            # Tk supplies its taskbar icon through the wrapper window or its class.
+            # Copy the handle so cleanup never destroys an icon owned by Tk.
+            try:
+                window = gui.GetParent(self.root.winfo_id())
+                source = (gui.SendMessage(window, wc.WM_GETICON, wc.ICON_BIG, 0)
+                          or gui.GetClassLong(window, wc.GCL_HICON)
+                          or gui.SendMessage(window, wc.WM_GETICON, wc.ICON_SMALL, 0)
+                          or gui.GetClassLong(window, wc.GCL_HICONSM))
+                if not source:
+                    return False
+                self.icon = gui.CopyIcon(source)
+            except gui.error:
+                return False
         flags = gui.NIF_ICON | gui.NIF_MESSAGE | gui.NIF_TIP
         data = (self.hwnd, 1, flags, NOTIFY, self.icon, APP_NAME + " · 双击打开设置，右键退出")
         for operation in (gui.NIM_MODIFY, gui.NIM_ADD):
@@ -76,18 +88,24 @@ class SettingsTray:
                 pass
         return False
 
+    def remove_icon(self):
+        if self.app.in_tray:
+            with suppress(gui.error):
+                gui.Shell_NotifyIcon(gui.NIM_DELETE, (self.hwnd, 1))
+            self.app.in_tray = False
+
     def hide(self):
-        self.app.mask_password()
-        if not self.ensure_icon():
-            if messagebox.askyesno("系统托盘不可用", "无法显示托盘图标。要直接退出设置程序吗？",
-                                   default=messagebox.NO, parent=self.root):
-                self.root.destroy()
+        if self.app.in_tray:
             return
+        self.app.mask_password()
         self.app.in_tray = True
         self.root.withdraw()
+        if not self.ensure_icon():
+            self.show()
+            self.root.iconify()
 
     def show(self):
-        self.app.in_tray = False
+        self.remove_icon()
         self.root.deiconify()
         self.root.lift()
         target = self.root.grab_current() or self.root
@@ -105,10 +123,12 @@ class SettingsTray:
         return 0
 
     def reinstall(self):
-        if not self.ensure_icon() and self.app.in_tray:
+        if self.app.in_tray and not self.ensure_icon():
             self.show()
 
     def notify(self, hwnd, msg, icon_id, event):
+        if not self.app.in_tray or icon_id != 1:
+            return 0
         if event == wc.WM_LBUTTONDBLCLK:
             self.activate()
         elif event == wc.WM_RBUTTONUP:
@@ -129,6 +149,8 @@ class SettingsTray:
         self.root.after(100, self.dispatch)
 
     def menu(self):
+        if not self.app.in_tray:
+            return
         popup = gui.CreatePopupMenu()
         try:
             gui.AppendMenu(popup, wc.MF_STRING, OPEN, "打开设置(&O)")
@@ -150,8 +172,7 @@ class SettingsTray:
 
     def close(self):
         if self.hwnd:
-            with suppress(gui.error):
-                gui.Shell_NotifyIcon(gui.NIM_DELETE, (self.hwnd, 1))
+            self.remove_icon()
             with suppress(gui.error):
                 gui.DestroyWindow(self.hwnd)
             self.hwnd = None

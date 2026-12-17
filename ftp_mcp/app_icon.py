@@ -1,4 +1,4 @@
-"""CC Team FTP transfer arrows, shared by the Windows executable and tray."""
+"""Transfer arrows for the executable file. The tray uses the live window icon."""
 import struct
 
 
