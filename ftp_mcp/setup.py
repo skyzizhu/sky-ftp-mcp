@@ -94,6 +94,8 @@ def permission_style(root, style):
 class App:
     def __init__(self, root):
         self.root = root
+        self.in_tray = False
+        self.pending_check = None
         root.title(f"{APP_NAME}  {__version__}   /   MCP 连接设置")
         root.configure(bg="#eff3f7")
         root.resizable(True,True)
@@ -684,6 +686,10 @@ class App:
         def check():
             if revision != self.revision:
                 return
+            if self.in_tray:
+                # Never present a credential or certificate dialog over another app.
+                self.pending_check = check
+                return
             if q.empty():
                 self.root.after(150,check)
                 return
@@ -811,12 +817,22 @@ def main():
             vault()
         root.destroy()
         return
+    tray = None
     try:
         app = App(root)
+        if sys.platform == "win32":
+            from .tray import SettingsTray
+            tray = SettingsTray(app)
+            if not tray.start():
+                root.destroy()
+                return
         root.mainloop()
     except Exception as e:
         messagebox.showerror("启动失败",str(e))
         raise
+    finally:
+        if tray:
+            tray.close()
 
 
 if __name__ == "__main__":
