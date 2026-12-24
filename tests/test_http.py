@@ -1,22 +1,53 @@
 import asyncio
+import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import httpx
+import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
+from ftp_mcp.config import Site
 
 
-def test_http(tmp_path):
+@pytest.fixture
+def download_site(tmp_path):
+    remote, local = tmp_path/"remote", tmp_path/"local"
+    remote.mkdir()
+    local.mkdir()
+    (remote/"example.txt").write_bytes(b"example")
+
+    class Handler(FTPHandler):
+        authorizer = DummyAuthorizer()
+    password = os.urandom(16).hex()
+    Handler.authorizer.add_user("test", password, str(remote), perm="elr")
+    ftp = FTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=ftp.serve_forever, kwargs=dict(timeout=.05, handle_exit=False), daemon=True)
+    thread.start()
+    try:
+        site = Site(protocol="ftp", host="127.0.0.1", port=ftp.socket.getsockname()[1],
+                    user="test", root="/", local=str(local), download=True, password_env="TEST_FTP_SECRET")
+        (tmp_path/"sites.json").write_text(json.dumps({"demo":site.model_dump()}))
+        yield password
+    finally:
+        ftp.close_all()
+        thread.join(timeout=2)
+
+
+def test_http(tmp_path, download_site):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}/mcp"
     token = os.urandom(24).hex()
     cmd = [os.environ["TEST_EXE"]] if "TEST_EXE" in os.environ else [sys.executable,"-m","ftp_mcp.server"]
-    env=dict(os.environ,FTP_MCP_TOKEN=token,FTP_MCP_HOME=str(tmp_path))
+    env=dict(os.environ,FTP_MCP_TOKEN=token,FTP_MCP_HOME=str(tmp_path),TEST_FTP_SECRET=download_site)
     job=None
     if os.name=="nt" and "TEST_EXE" in os.environ:
         # A one-file bootloader runs the HTTP server in a child process.
@@ -33,6 +64,14 @@ def test_http(tmp_path):
                     assert (await session.call_tool("ftp_search_files",{"server":"none","query":"a"})).isError
                     result = await session.call_tool("ftp_list_servers",{})
                     assert not result.isError
+                    result = await session.call_tool("ftp_download_file", {
+                        "server":"demo", "remote_path":"/example.txt",
+                        "local_path":"copy.txt", "include_local_path":True})
+                    assert not result.isError
+                    payload = json.loads(result.content[0].text)
+                    assert "local_absolute_path" not in payload
+                    assert str(tmp_path) not in str(payload) and tmp_path.name not in str(payload)
+                    assert (tmp_path/"local"/"copy.txt").read_bytes() == b"example"
     try:
         if job is not None:
             win32job.AssignProcessToJobObject(job,p._handle)

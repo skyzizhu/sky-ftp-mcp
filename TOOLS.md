@@ -24,7 +24,7 @@
 | `ftp_stat` | path，读取单项信息，时间和大小依赖服务器 |
 | `ftp_read_file` | path，encoding 默认 utf-8-sig，可选 gb18030，最多前 64 KiB |
 | `ftp_upload_file` | local_path、remote_path，远端父目录必须已存在 |
-| `ftp_download_file` | remote_path、local_path，可创建本地父目录，expected_sha256 可选 |
+| `ftp_download_file` | remote_path、local_path，可创建本地父目录，expected_sha256 可选。本机 stdio 模式仅在 include_local_path=true 且下载成功时返回 local_absolute_path，HTTP、预览和默认调用均不返回绝对路径 |
 | `ftp_upload_directory` | local_path、remote_path，包含空文件夹 |
 | `ftp_download_directory` | remote_path、local_path，下载指定远程子目录 |
 | `ftp_create_directory` | path，parents 默认 true |

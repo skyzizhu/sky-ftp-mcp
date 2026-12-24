@@ -246,7 +246,7 @@ class Files:
         self.t.remove(dest, kind)
         return dict(deleted=path,dry_run=False)
 
-    def transfer(self, local, remote, up, directory, dry_run, expected_sha256=""):
+    def transfer(self, local, remote, up, directory, dry_run, expected_sha256="", include_local_path=False):
         if expected_sha256 and (up or directory or not re.fullmatch(r"[a-fA-F0-9]{64}",expected_sha256)):
             raise ValueError("下载单个文件时 SHA-256 应为 64 位十六进制数")
         # Preflight the entire source tree before writing anything.
@@ -319,5 +319,7 @@ class Files:
                 count += received
         if not directory:
             result["sha256"] = digest
+            if not up and include_local_path:
+                result["local_absolute_path"] = str(loc)
         result["bytes"] = count
         return result

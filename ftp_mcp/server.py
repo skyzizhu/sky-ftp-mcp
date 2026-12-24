@@ -1,4 +1,5 @@
 import argparse
+from contextvars import ContextVar
 from functools import partial
 import anyio
 from logging.handlers import RotatingFileHandler
@@ -38,6 +39,10 @@ mcp = FastMCP(APP_NAME, instructions=(
     stateless_http=True, json_response=True,
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
         allowed_hosts=["127.0.0.1:*","localhost:*"], allowed_origins=[]))
+
+
+# Only a local stdio session can opt into a successful download's path.
+_local_stdio = ContextVar("local_stdio", default=False)
 
 
 def tool(read=False, destructive=False):
@@ -197,11 +202,13 @@ async def ftp_upload_directory(server: str, local_path: str, remote_path: str, c
 
 @tool()
 def ftp_download_file(server: str, remote_path: str, local_path: str, dry_run: bool = False,
-                      expected_sha256: str = ""):
+                      expected_sha256: str = "", include_local_path: bool = False):
     """Download to a new relative filename. Optionally require a known SHA-256 hex digest.
-    Returns sha256 on success. Never overwrite or publish a partial file."""
+    Returns sha256 on success. For local parsing only, include_local_path=true returns
+    local_absolute_path over stdio after download. Never overwrite or publish a partial file."""
     return run(server,"download",local_path,remote_path,directory=False,dry_run=dry_run,
-               expected_sha256=expected_sha256)
+               expected_sha256=expected_sha256,
+               include_local_path=include_local_path and _local_stdio.get())
 
 
 @tool()
@@ -285,7 +292,11 @@ def main():
             uvicorn.run(http_app(token),host="127.0.0.1",port=args.port,access_log=False)
     else:
         with scheduler():
-            mcp.run(transport="stdio")
+            token = _local_stdio.set(True)
+            try:
+                mcp.run(transport="stdio")
+            finally:
+                _local_stdio.reset(token)
 
 
 if __name__ == "__main__":

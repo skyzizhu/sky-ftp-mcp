@@ -129,6 +129,16 @@ def test_stdio(tmp_path):
                 assert not list((local/"out").iterdir())
                 downloaded=await call("download_file",remote_path="/项目/t",local_path="out/doc",expected_sha256=digest)
                 assert downloaded["sha256"]==digest
+                assert "local_absolute_path" not in downloaded
+                request = dict(remote_path="/项目/t", local_path="out/项目 原件.txt",
+                               include_local_path=True, expected_sha256=digest)
+                await call("download_file", True, server="ro", **request)
+                preview = await call("download_file", dry_run=True, **request)
+                assert "local_absolute_path" not in preview
+                located = await call("download_file", **request)
+                actual = Path(located["local_absolute_path"])
+                assert actual.is_absolute() and actual == local.resolve() / request["local_path"]
+                assert hashlib.sha256(actual.read_bytes()).hexdigest() == digest
                 assert (local/"out/doc").read_bytes()==(local/"测试.txt").read_bytes()
                 await call("download_file",True,remote_path="/项目/t",local_path="out/doc")
                 await call("download_file",True,remote_path="/项目/t",local_path="../bad")
